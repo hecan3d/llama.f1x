@@ -1,0 +1,9 @@
+build/
+llama.exe
+*.obj
+*.pdb
+*.s
+*.gguf
+__pycache__/
+*.pyc
+.DS_Store

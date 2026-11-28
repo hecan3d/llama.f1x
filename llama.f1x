@@ -1,0 +1,1747 @@
+# llama.f1x — LLaMA / Qwen2 inference runtime written in F1ux
+# Supports:
+#   1) GGUF v2/v3 (F32, Q4_K, Q8_0, Q6_K) via Win32 mmap + GGUF BPE tokenizer
+#   2) HuggingFace .safetensors + config.json + tokenizer.json (AVX2/FMA ml.* engine)
+
+import io
+import mem
+import ml
+import math
+
+extern "c":
+    fn exp(x: f64) -> f64
+    fn clock() -> i64
+    fn f1ux_print_cstr(s: ptr[u8])
+    fn f1ux_file_exists(path: ptr[u8]) -> bool
+    fn f1ux_file_open(path: ptr[u8], mode: i32) -> ptr[u8]
+    fn f1ux_file_size(file: ptr[u8]) -> i64
+    fn f1ux_file_read(file: ptr[u8], buf: ptr[u8], size: i64) -> i64
+    fn f1ux_file_close(file: ptr[u8])
+    fn f1ux_tensor_destroy(t: ptr[u8])
+    fn f1ux_tensor_from_data(ndim: i64, shape: ptr[i64], src: ptr[f32]) -> ptr[u8]
+    fn f1ux_dequant_q8_0(data: ptr[u8], byte_len: i64, rows: i64, cols: i64) -> ptr[u8]
+    fn f1ux_dequant_q4_k(data: ptr[u8], byte_len: i64, rows: i64, cols: i64) -> ptr[u8]
+    fn f1ux_dequant_q6_k(data: ptr[u8], byte_len: i64, rows: i64, cols: i64) -> ptr[u8]
+    fn f1ux_matmul_q8_0(a: ptr[u8], b_data: ptr[u8], b_bytes: i64, out_features: i64) -> ptr[u8]
+    fn f1ux_matmul_q4_k(a: ptr[u8], b_data: ptr[u8], b_bytes: i64, out_features: i64) -> ptr[u8]
+    fn f1ux_matmul_q6_k(a: ptr[u8], b_data: ptr[u8], b_bytes: i64, out_features: i64) -> ptr[u8]
+    fn f1ux_rope_neox_new(x: ptr[u8], pos: i64, theta: f32) -> ptr[u8]
+    fn f1ux_ml_has_cuda() -> bool
+    fn f1ux_ml_set_device(name: ptr[u8]) -> bool
+    fn f1ux_ml_device() -> str
+    fn fflush(stream: ptr[u8]) -> i32
+
+# ----------------------------------------------------------------------------
+# Low-level string, CLI, and binary helpers
+
+fn cstr_len(p: ptr[u8]) -> i64:
+    let n: i64 = 0
+    while p[n] != 0_u8:
+        n += 1
+    return n
+
+fn is_safetensors_ext(p: ptr[u8], plen: i64) -> bool:
+    if plen < 12:
+        return false
+    let o: i64 = plen - 12
+    # ".safetensors"
+    return p[o] == 46_u8 and p[o + 1] == 115_u8 and p[o + 2] == 97_u8 and p[o + 3] == 102_u8 and p[o + 4] == 101_u8 and p[o + 5] == 116_u8 and p[o + 6] == 101_u8 and p[o + 7] == 110_u8 and p[o + 8] == 115_u8 and p[o + 9] == 111_u8 and p[o + 10] == 114_u8 and p[o + 11] == 115_u8
+
+fn join_cstr(ar: ptr[mem.Arena], a: ptr[u8], alen: i64, b: ptr[u8], blen: i64) -> ptr[u8]:
+    let buf = ar.alloc[u8](alen + blen + 1)
+    for i in 0..alen:
+        buf[i] = a[i]
+    for i in 0..blen:
+        buf[alen + i] = b[i]
+    buf[alen + blen] = 0_u8
+    return buf
+
+fn dirname_cstr(ar: ptr[mem.Arena], path: ptr[u8], plen: i64, out_len: ptr[i64]) -> ptr[u8]:
+    let last_sep: i64 = -1
+    for i in 0..plen:
+        if path[i] == 47_u8 or path[i] == 92_u8:
+            last_sep = i
+    if last_sep < 0:
+        let buf = ar.alloc[u8](2)
+        buf[0] = 46_u8
+        buf[1] = 0_u8
+        out_len[0] = 1
+        return buf
+    let buf = ar.alloc[u8](last_sep + 1)
+    for i in 0..last_sep:
+        buf[i] = path[i]
+    buf[last_sep] = 0_u8
+    out_len[0] = last_sep
+    return buf
+
+fn fmt_layer_tensor(ar: ptr[mem.Arena], layer: i64, suffix: ptr[u8], slen: i64) -> ptr[u8]:
+    let prefix: str = "model.layers."
+    let digits = ar.alloc[u8](16)
+    let nd: i64 = 0
+    let v: i64 = layer
+    if v == 0:
+        digits[0] = 48_u8
+        nd = 1
+    else:
+        let tmp = ar.alloc[u8](16)
+        let tn: i64 = 0
+        while v > 0:
+            tmp[tn] = (48 + (v % 10)) as u8
+            v /= 10
+            tn += 1
+        for i in 0..tn:
+            digits[i] = tmp[tn - 1 - i]
+        nd = tn
+
+    let total: i64 = 13 + nd + slen
+    let buf = ar.alloc[u8](total + 1)
+    let p_arr = prefix.data as ptr[u8]
+    let pos: i64 = 0
+    for i in 0..13:
+        buf[pos] = p_arr[i]
+        pos += 1
+    for i in 0..nd:
+        buf[pos] = digits[i]
+        pos += 1
+    for i in 0..slen:
+        buf[pos] = suffix[i]
+        pos += 1
+    buf[total] = 0_u8
+    return buf
+
+fn parse_i64_cstr(p: ptr[u8], plen: i64) -> i64:
+    if plen == 0:
+        return 0
+    let i: i64 = 0
+    let neg: bool = false
+    if p[0] == 45_u8:
+        neg = true
+        i = 1
+    let val: i64 = 0
+    while i < plen:
+        let c = p[i]
+        if c >= 48_u8 and c <= 57_u8:
+            val = val * 10 + ((c - 48_u8) as i64)
+        else:
+            break
+        i += 1
+    if neg:
+        return -val
+    return val
+
+fn parse_f32_cstr(p: ptr[u8], plen: i64) -> f32:
+    if plen == 0:
+        return 0.0_f32
+    let i: i64 = 0
+    let neg: bool = false
+    if p[0] == 45_u8:
+        neg = true
+        i = 1
+    let val: f64 = 0.0
+    while i < plen:
+        let c = p[i]
+        if c >= 48_u8 and c <= 57_u8:
+            val = val * 10.0 + ((c - 48_u8) as f64)
+            i += 1
+        else:
+            break
+    if i < plen and p[i] == 46_u8:
+        i += 1
+        let div: f64 = 10.0
+        while i < plen:
+            let c = p[i]
+            if c >= 48_u8 and c <= 57_u8:
+                val += ((c - 48_u8) as f64) / div
+                div *= 10.0
+                i += 1
+            else:
+                break
+    if neg:
+        val = -val
+    return val as f32
+
+fn parse_cmdline(ar: ptr[mem.Arena], out_ptrs: ptr[ptr[u8]], out_lens: ptr[i64], max_args: i64) -> i64:
+    let args = f1ux_os_args()
+    let argc: i64 = args.len
+    if argc > max_args:
+        argc = max_args
+    for i in 0..argc:
+        let s: str = args[i]
+        let alen: i64 = s.len
+        let buf = ar.alloc[u8](alen + 1)
+        let sp: ptr[u8] = s.data
+        for j in 0..alen:
+            buf[j] = sp[j]
+        buf[alen] = 0_u8
+        out_ptrs[i] = buf
+        out_lens[i] = alen
+    return argc
+
+fn read_file_head(ar: ptr[mem.Arena], path: ptr[u8], max_bytes: i64, out_len: ptr[i64]) -> ptr[u8]:
+    let f = f1ux_file_open(path, 3)
+    if (f as i64) == 0:
+        out_len[0] = 0
+        return 0 as ptr[u8]
+    let buf = ar.alloc[u8](max_bytes)
+    let rd: i64 = f1ux_file_read(f, buf, max_bytes)
+    f1ux_file_close(f)
+    out_len[0] = rd
+    return buf
+
+fn read_bin_file(ar: ptr[mem.Arena], path: ptr[u8], out_len: ptr[i64]) -> ptr[u8]:
+    let f = f1ux_file_open(path, 3)
+    if (f as i64) == 0:
+        out_len[0] = 0
+        return 0 as ptr[u8]
+    let sz: i64 = f1ux_file_size(f)
+    if sz <= 0:
+        f1ux_file_close(f)
+        out_len[0] = 0
+        return 0 as ptr[u8]
+    let buf = ar.alloc[u8](sz)
+    let rd: i64 = f1ux_file_read(f, buf, sz)
+    f1ux_file_close(f)
+    out_len[0] = rd
+    return buf
+
+fn read_i32(buf: ptr[u8], off: i64) -> i32:
+    let b0: i32 = buf[off] as i32
+    let b1: i32 = buf[off + 1] as i32
+    let b2: i32 = buf[off + 2] as i32
+    let b3: i32 = buf[off + 3] as i32
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+
+fn read_u32(buf: ptr[u8], off: i64) -> u32:
+    let b0: u32 = buf[off] as u32
+    let b1: u32 = buf[off + 1] as u32
+    let b2: u32 = buf[off + 2] as u32
+    let b3: u32 = buf[off + 3] as u32
+    return b0 | (b1 << 8_u32) | (b2 << 16_u32) | (b3 << 24_u32)
+
+fn read_u64(buf: ptr[u8], off: i64) -> u64:
+    let lo: u64 = read_u32(buf, off) as u64
+    let hi: u64 = read_u32(buf, off + 4) as u64
+    return lo | (hi << 32_u64)
+
+# ----------------------------------------------------------------------------
+# JSON config.json lightweight parser
+
+fn json_find_key(buf: ptr[u8], len: i64, key: ptr[u8], klen: i64) -> i64:
+    let i: i64 = 0
+    while i + klen + 2 < len:
+        if buf[i] == 34_u8:
+            let ok: bool = true
+            for j in 0..klen:
+                if buf[i + 1 + j] != key[j]:
+                    ok = false
+                    break
+            if ok and buf[i + 1 + klen] == 34_u8:
+                let p: i64 = i + 2 + klen
+                while p < len and (buf[p] == 32_u8 or buf[p] == 9_u8 or buf[p] == 10_u8 or buf[p] == 13_u8):
+                    p += 1
+                if p < len and buf[p] == 58_u8:
+                    p += 1
+                    while p < len and (buf[p] == 32_u8 or buf[p] == 9_u8 or buf[p] == 10_u8 or buf[p] == 13_u8):
+                        p += 1
+                    return p
+        i += 1
+    return -1
+
+fn json_get_i64(buf: ptr[u8], len: i64, key: ptr[u8], klen: i64, def_val: i64) -> i64:
+    let p: i64 = json_find_key(buf, len, key, klen)
+    if p < 0:
+        return def_val
+    let end_p: i64 = p
+    while end_p < len and ((buf[end_p] >= 48_u8 and buf[end_p] <= 57_u8) or buf[end_p] == 45_u8):
+        end_p += 1
+    if end_p == p:
+        return def_val
+    return parse_i64_cstr(buf + p, end_p - p)
+
+fn json_get_f32(buf: ptr[u8], len: i64, key: ptr[u8], klen: i64, def_val: f32) -> f32:
+    let p: i64 = json_find_key(buf, len, key, klen)
+    if p < 0:
+        return def_val
+    let end_p: i64 = p
+    while end_p < len and ((buf[end_p] >= 48_u8 and buf[end_p] <= 57_u8) or buf[end_p] == 45_u8 or buf[end_p] == 46_u8):
+        end_p += 1
+    if end_p == p:
+        return def_val
+    return parse_f32_cstr(buf + p, end_p - p)
+
+# ----------------------------------------------------------------------------
+# Safetensors + ml.* Transformer Engine
+
+struct SFConfig:
+    dim: i64
+    hidden_dim: i64
+    n_layers: i64
+    n_heads: i64
+    n_kv_heads: i64
+    head_dim: i64
+    kv_dim: i64
+    vocab_size: i64
+    seq_len: i64
+    rms_eps: f32
+    rope_theta: f32
+
+struct SFLayer:
+    att_norm: ptr[u8]
+    wq: ptr[u8]
+    wk: ptr[u8]
+    wv: ptr[u8]
+    wo: ptr[u8]
+    ffn_norm: ptr[u8]
+    w_gate: ptr[u8]
+    w_up: ptr[u8]
+    w_down: ptr[u8]
+    k_cache: ptr[u8]
+    v_cache: ptr[u8]
+
+extern "c":
+    fn f1ux_load_safetensors(path: ptr[u8], name: ptr[u8]) -> ptr[u8]
+    fn f1ux_tensor_transpose_new(t: ptr[u8]) -> ptr[u8]
+    fn f1ux_tensor_create_2d(r: i64, c: i64) -> ptr[u8]
+    fn f1ux_embedding_new(table: ptr[u8], id: i64) -> ptr[u8]
+    fn f1ux_rms_norm_new(x: ptr[u8], w: ptr[u8], eps: f32) -> ptr[u8]
+    fn f1ux_matmul_new(a: ptr[u8], b: ptr[u8]) -> ptr[u8]
+    fn f1ux_rope_new(x: ptr[u8], pos: i64, theta: f32) -> ptr[u8]
+    fn f1ux_kv_cache_update(cache: ptr[u8], pos: i64, vec: ptr[u8])
+    fn f1ux_tensor_reshape_2d(t: ptr[u8], rows: i64, cols: i64) -> ptr[u8]
+    fn f1ux_attention_step(q: ptr[u8], kc: ptr[u8], vc: ptr[u8], pos: i64, nqh: i64, nkvh: i64, hd: i64) -> ptr[u8]
+    fn f1ux_tensor_add_new(a: ptr[u8], b: ptr[u8]) -> ptr[u8]
+    fn f1ux_tensor_mul_new(a: ptr[u8], b: ptr[u8]) -> ptr[u8]
+    fn f1ux_silu_new(a: ptr[u8]) -> ptr[u8]
+    fn f1ux_tensor_scale_new(a: ptr[u8], s: f32) -> ptr[u8]
+    fn f1ux_softmax_rows_new(a: ptr[u8]) -> ptr[u8]
+    fn f1ux_tensor_argmax(a: ptr[u8]) -> i64
+    fn f1ux_tensor_get(t: ptr[u8], idx: i64) -> f32
+    fn f1ux_tokenizer_load(path: ptr[u8]) -> ptr[u8]
+
+fn load_sf_transposed(sf_path: ptr[u8], name: ptr[u8]) -> ptr[u8]:
+    let raw = f1ux_load_safetensors(sf_path, name)
+    if (raw as i64) == 0:
+        return 0 as ptr[u8]
+    let tr = f1ux_tensor_transpose_new(raw)
+    f1ux_tensor_destroy(raw)
+    return tr
+
+fn sample_probs_tensor(probs: ptr[u8], vocab_size: i64, topp: f32, rng: ptr[u64]) -> i64:
+    let s: u64 = rng[0]
+    s = s ^ (s >> 12_u64)
+    s = s ^ (s << 25_u64)
+    s = s ^ (s >> 27_u64)
+    rng[0] = s
+    let coin: f32 = (((((s * 0x2545F4914F6CDD1D_u64) >> 32_u64) as u32) >> 8_u32) as f32) / 16777216.0_f32
+
+    let cdf: f32 = 0.0_f32
+    for i in 0..vocab_size:
+        cdf += f1ux_tensor_get(probs, i)
+        if coin < cdf:
+            return i
+    return vocab_size - 1
+
+fn cstr_eq_lit(p: ptr[u8], plen: i64, lit: ptr[u8], llen: i64) -> bool:
+    if plen != llen:
+        return false
+    for i in 0..plen:
+        if p[i] != lit[i]:
+            return false
+    return true
+
+fn cstr_starts_lit(p: ptr[u8], plen: i64, lit: ptr[u8], llen: i64) -> bool:
+    if plen < llen:
+        return false
+    for i in 0..llen:
+        if p[i] != lit[i]:
+            return false
+    return true
+
+fn enable_ansi_console():
+    return
+
+fn put_ansi(ar: ptr[mem.Arena], code: ptr[u8], clen: i64):
+    let buf = ar.alloc[u8](clen + 4)
+    buf[0] = 27_u8
+    buf[1] = 91_u8
+    for i in 0..clen:
+        buf[2 + i] = code[i]
+    buf[2 + clen] = 109_u8
+    buf[3 + clen] = 0_u8
+    f1ux_print_cstr(buf)
+
+fn clr_reset(ar: ptr[mem.Arena]):
+    let s: str = "0"
+    put_ansi(ar, s.data, s.len)
+
+fn clr_cyan(ar: ptr[mem.Arena]):
+    let s: str = "1;36"
+    put_ansi(ar, s.data, s.len)
+
+fn clr_green(ar: ptr[mem.Arena]):
+    let s: str = "1;32"
+    put_ansi(ar, s.data, s.len)
+
+fn clr_yellow(ar: ptr[mem.Arena]):
+    let s: str = "1;33"
+    put_ansi(ar, s.data, s.len)
+
+fn clr_gray(ar: ptr[mem.Arena]):
+    let s: str = "90"
+    put_ansi(ar, s.data, s.len)
+
+fn clr_white(ar: ptr[mem.Arena]):
+    let s: str = "1;37"
+    put_ansi(ar, s.data, s.len)
+
+fn clear_line_cr(ar: ptr[mem.Arena]):
+    let buf = ar.alloc[u8](5)
+    buf[0] = 13_u8
+    buf[1] = 27_u8
+    buf[2] = 91_u8
+    buf[3] = 75_u8
+    buf[4] = 0_u8
+    f1ux_print_cstr(buf)
+
+fn print_cli_banner(ar: ptr[mem.Arena], cfg: ptr[SFConfig], arch_name: ptr[u8], has_tok: bool, temp: f32, topp: f32, steps: i64, use_gpu: bool):
+    clr_cyan(ar)
+    print("  +------------------------------------------------------------+")
+    print_raw("  |  llama.f1x  ")
+    clr_gray(ar)
+    print_raw("F1ux LLM Runtime  ")
+    if use_gpu:
+        clr_green(ar)
+        print_raw("[CUDA GPU]                 ")
+    else:
+        clr_yellow(ar)
+        print_raw("[CPU AVX2]                 ")
+    clr_cyan(ar)
+    print("|")
+    print("  +------------------------------------------------------------+")
+    clr_reset(ar)
+
+    clr_gray(ar)
+    print_raw("  arch: ")
+    clr_white(ar)
+    f1ux_print_cstr(arch_name)
+    clr_gray(ar)
+    print(" | dim=", cfg.dim, "| layers=", cfg.n_layers, "| heads=", cfg.n_heads, "/", cfg.n_kv_heads, "| vocab=", cfg.vocab_size)
+    print("  cfg : temp=", temp, "| top_p=", topp, "| max_steps=", steps, "| ctx=", cfg.seq_len)
+    print("  cmds: /help  /info  /reset  /temp <f>  /steps <n>  /gpu  /cpu  /exit")
+    clr_reset(ar)
+    print("")
+    fflush(0 as ptr[u8])
+
+fn print_chat_help(ar: ptr[mem.Arena]):
+    clr_cyan(ar)
+    print("  Commands:")
+    clr_reset(ar)
+    print("    /help        show commands")
+    print("    /info        model, device & context usage")
+    print("    /reset       clear KV-cache context")
+    print("    /temp <f>    set temperature (0.0 = greedy)")
+    print("    /steps <n>   set max tokens per reply")
+    print("    /gpu | /cpu  switch compute device")
+    print("    /exit        quit")
+    fflush(0 as ptr[u8])
+
+fn generate_turn(ar: ptr[mem.Arena], cfg: ptr[SFConfig], emb_w: ptr[u8], final_norm: ptr[u8], lm_head: ptr[u8], layers: ptr[SFLayer], tok: ptr[u8], prompt_ptr: ptr[u8], prompt_len: i64, start_pos: i64, max_steps: i64, temp: f32, topp: f32, rng_s: ptr[u64]) -> i64:
+    let prompt_ids = ar.alloc[i64](1)
+    let n_prompt: i64 = 0
+    if (tok as i64) != 0 and prompt_len > 0:
+        let enc = ml.tokenizer_encode(tok, prompt_ptr, ar)
+        if enc.len > 0:
+            prompt_ids = enc.data as ptr[i64]
+            n_prompt = enc.len
+    if n_prompt == 0:
+        prompt_ids[0] = 1
+        n_prompt = 1
+
+    let pos: i64 = start_pos
+    let end_pos: i64 = start_pos + max_steps
+    if end_pos > cfg.seq_len:
+        end_pos = cfg.seq_len
+
+    let token: i64 = prompt_ids[0]
+    let p_idx: i64 = 0
+    let gen_count: i64 = 0
+    let t_start: i64 = 0
+
+    while pos < end_pos:
+        let x = f1ux_embedding_new(emb_w, token)
+        for l in 0..cfg.n_layers:
+            let xn = f1ux_rms_norm_new(x, layers[l].att_norm, cfg.rms_eps)
+            let q_raw = f1ux_matmul_new(xn, layers[l].wq)
+            let k_raw = f1ux_matmul_new(xn, layers[l].wk)
+            let v = f1ux_matmul_new(xn, layers[l].wv)
+            let q_h = f1ux_tensor_reshape_2d(q_raw, cfg.n_heads, cfg.head_dim)
+            let k_h = f1ux_tensor_reshape_2d(k_raw, cfg.n_kv_heads, cfg.head_dim)
+            let q_rot = f1ux_rope_new(q_h, pos, cfg.rope_theta)
+            let k_rot = f1ux_rope_new(k_h, pos, cfg.rope_theta)
+            let q = f1ux_tensor_reshape_2d(q_rot, 1, cfg.dim)
+            let k = f1ux_tensor_reshape_2d(k_rot, 1, cfg.kv_dim)
+
+            f1ux_kv_cache_update(layers[l].k_cache, pos, k)
+            f1ux_kv_cache_update(layers[l].v_cache, pos, v)
+
+            let attn = f1ux_attention_step(q, layers[l].k_cache, layers[l].v_cache, pos, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim)
+            let attn_proj = f1ux_matmul_new(attn, layers[l].wo)
+            let x_mid = f1ux_tensor_add_new(x, attn_proj)
+
+            f1ux_tensor_destroy(xn)
+            f1ux_tensor_destroy(q_raw)
+            f1ux_tensor_destroy(k_raw)
+            f1ux_tensor_destroy(q_h)
+            f1ux_tensor_destroy(k_h)
+            f1ux_tensor_destroy(q_rot)
+            f1ux_tensor_destroy(k_rot)
+            f1ux_tensor_destroy(v)
+            f1ux_tensor_destroy(q)
+            f1ux_tensor_destroy(k)
+            f1ux_tensor_destroy(attn)
+            f1ux_tensor_destroy(attn_proj)
+            f1ux_tensor_destroy(x)
+
+            let xn2 = f1ux_rms_norm_new(x_mid, layers[l].ffn_norm, cfg.rms_eps)
+            let g_lin = f1ux_matmul_new(xn2, layers[l].w_gate)
+            let g_act = f1ux_silu_new(g_lin)
+            let u_lin = f1ux_matmul_new(xn2, layers[l].w_up)
+            let swiglu = f1ux_tensor_mul_new(g_act, u_lin)
+            let ffn_out = f1ux_matmul_new(swiglu, layers[l].w_down)
+            x = f1ux_tensor_add_new(x_mid, ffn_out)
+
+            f1ux_tensor_destroy(xn2)
+            f1ux_tensor_destroy(g_lin)
+            f1ux_tensor_destroy(g_act)
+            f1ux_tensor_destroy(u_lin)
+            f1ux_tensor_destroy(swiglu)
+            f1ux_tensor_destroy(ffn_out)
+            f1ux_tensor_destroy(x_mid)
+
+        let xf = f1ux_rms_norm_new(x, final_norm, cfg.rms_eps)
+        let logits = f1ux_matmul_new(xf, lm_head)
+        f1ux_tensor_destroy(x)
+        f1ux_tensor_destroy(xf)
+
+        let next: i64 = 0
+        p_idx += 1
+        if p_idx < n_prompt:
+            next = prompt_ids[p_idx]
+        else:
+            if temp <= 0.0_f32:
+                next = f1ux_tensor_argmax(logits)
+            else:
+                let scaled = f1ux_tensor_scale_new(logits, 1.0_f32 / temp)
+                let probs = f1ux_softmax_rows_new(scaled)
+                next = sample_probs_tensor(probs, cfg.vocab_size, topp, rng_s)
+                f1ux_tensor_destroy(scaled)
+                f1ux_tensor_destroy(probs)
+
+        f1ux_tensor_destroy(logits)
+        pos += 1
+
+        if p_idx >= n_prompt:
+            if next == 2:
+                break
+            if (tok as i64) != 0:
+                let piece = ml.tokenizer_decode(tok, next)
+                print_raw(piece)
+            else:
+                print_raw("[", next, "]")
+            fflush(0 as ptr[u8])
+            gen_count += 1
+            if t_start == 0:
+                t_start = clock()
+
+        token = next
+
+    print("")
+    if gen_count > 1:
+        let elapsed_ms: i64 = clock() - t_start
+        if elapsed_ms > 0:
+            let tok_s: f64 = ((gen_count - 1) as f64) * 1000.0 / (elapsed_ms as f64)
+            print("[", gen_count, "tokens,", tok_s, "tok/s ]")
+    fflush(0 as ptr[u8])
+    return pos
+
+fn run_safetensors(ar: ptr[mem.Arena], sf_path: ptr[u8], sf_len: i64, tok_override: ptr[u8], prompt_ptr: ptr[u8], prompt_len: i64, steps: i64, temp: f32, topp: f32, seed: u64, interactive: bool, use_gpu: bool) -> i32:
+    let dir_len: i64 = 0
+    let dir = dirname_cstr(ar, sf_path, sf_len, &dir_len)
+
+    let cfg_lit: str = "/config.json"
+    let cfg_path = join_cstr(ar, dir, dir_len, cfg_lit.data, cfg_lit.len)
+    if not f1ux_file_exists(cfg_path):
+        print("Error: config.json not found next to model.safetensors")
+        return 1
+
+    let cfg_len: i64 = 0
+    let cfg_buf = read_bin_file(ar, cfg_path, &cfg_len)
+
+    let k_dim: str = "hidden_size"
+    let k_hid: str = "intermediate_size"
+    let k_lay: str = "num_hidden_layers"
+    let k_hd: str = "num_attention_heads"
+    let k_kvh: str = "num_key_value_heads"
+    let k_voc: str = "vocab_size"
+    let k_seq: str = "max_position_embeddings"
+    let k_eps: str = "rms_norm_eps"
+    let k_th: str = "rope_theta"
+
+    let cfg = ar.alloc[SFConfig](1)
+    cfg.dim = json_get_i64(cfg_buf, cfg_len, k_dim.data, k_dim.len, 512)
+    cfg.hidden_dim = json_get_i64(cfg_buf, cfg_len, k_hid.data, k_hid.len, 1024)
+    cfg.n_layers = json_get_i64(cfg_buf, cfg_len, k_lay.data, k_lay.len, 1)
+    cfg.n_heads = json_get_i64(cfg_buf, cfg_len, k_hd.data, k_hd.len, 8)
+    cfg.n_kv_heads = json_get_i64(cfg_buf, cfg_len, k_kvh.data, k_kvh.len, cfg.n_heads)
+    cfg.vocab_size = json_get_i64(cfg_buf, cfg_len, k_voc.data, k_voc.len, 32000)
+    cfg.seq_len = json_get_i64(cfg_buf, cfg_len, k_seq.data, k_seq.len, 2048)
+    cfg.rms_eps = json_get_f32(cfg_buf, cfg_len, k_eps.data, k_eps.len, 0.00001_f32)
+    cfg.rope_theta = json_get_f32(cfg_buf, cfg_len, k_th.data, k_th.len, 10000.0_f32)
+    cfg.head_dim = cfg.dim / cfg.n_heads
+    cfg.kv_dim = cfg.n_kv_heads * cfg.head_dim
+
+    let emb_name: str = "model.embed_tokens.weight"
+    let emb_w = f1ux_load_safetensors(sf_path, emb_name.data)
+    if (emb_w as i64) == 0:
+        print("Error: failed to load model.embed_tokens.weight")
+        return 1
+
+    let norm_name: str = "model.norm.weight"
+    let final_norm = f1ux_load_safetensors(sf_path, norm_name.data)
+    let head_name: str = "lm_head.weight"
+    let lm_head = load_sf_transposed(sf_path, head_name.data)
+    if (lm_head as i64) == 0:
+        lm_head = f1ux_tensor_transpose_new(emb_w)
+
+    let s_an: str = ".input_layernorm.weight"
+    let s_wq: str = ".self_attn.q_proj.weight"
+    let s_wk: str = ".self_attn.k_proj.weight"
+    let s_wv: str = ".self_attn.v_proj.weight"
+    let s_wo: str = ".self_attn.o_proj.weight"
+    let s_fn: str = ".post_attention_layernorm.weight"
+    let s_wg: str = ".mlp.gate_proj.weight"
+    let s_wu: str = ".mlp.up_proj.weight"
+    let s_wd: str = ".mlp.down_proj.weight"
+
+    let layers = ar.alloc[SFLayer](cfg.n_layers)
+    for l in 0..cfg.n_layers:
+        layers[l].att_norm = f1ux_load_safetensors(sf_path, fmt_layer_tensor(ar, l, s_an.data, s_an.len))
+        layers[l].wq = load_sf_transposed(sf_path, fmt_layer_tensor(ar, l, s_wq.data, s_wq.len))
+        layers[l].wk = load_sf_transposed(sf_path, fmt_layer_tensor(ar, l, s_wk.data, s_wk.len))
+        layers[l].wv = load_sf_transposed(sf_path, fmt_layer_tensor(ar, l, s_wv.data, s_wv.len))
+        layers[l].wo = load_sf_transposed(sf_path, fmt_layer_tensor(ar, l, s_wo.data, s_wo.len))
+        layers[l].ffn_norm = f1ux_load_safetensors(sf_path, fmt_layer_tensor(ar, l, s_fn.data, s_fn.len))
+        layers[l].w_gate = load_sf_transposed(sf_path, fmt_layer_tensor(ar, l, s_wg.data, s_wg.len))
+        layers[l].w_up = load_sf_transposed(sf_path, fmt_layer_tensor(ar, l, s_wu.data, s_wu.len))
+        layers[l].w_down = load_sf_transposed(sf_path, fmt_layer_tensor(ar, l, s_wd.data, s_wd.len))
+        layers[l].k_cache = f1ux_tensor_create_2d(cfg.seq_len, cfg.kv_dim)
+        layers[l].v_cache = f1ux_tensor_create_2d(cfg.seq_len, cfg.kv_dim)
+
+    let tok_path: ptr[u8] = tok_override
+    if (tok_path as i64) == 0:
+        let tok_lit: str = "/tokenizer.json"
+        tok_path = join_cstr(ar, dir, dir_len, tok_lit.data, tok_lit.len)
+
+    let tok: ptr[u8] = 0 as ptr[u8]
+    if f1ux_file_exists(tok_path):
+        tok = f1ux_tokenizer_load(tok_path)
+
+    if steps <= 0 or steps > cfg.seq_len:
+        steps = cfg.seq_len
+
+    let has_tok: bool = (tok as i64) != 0
+    let rng_s: u64 = seed
+    let pos: i64 = 0
+
+    if not interactive and prompt_len > 0:
+        print("llama.f1x [safetensors/AVX2]: dim=", cfg.dim, "layers=", cfg.n_layers, "heads=", cfg.n_heads, "kv=", cfg.n_kv_heads)
+        fflush(0 as ptr[u8])
+        generate_turn(ar, cfg, emb_w, final_norm, lm_head, layers, tok, prompt_ptr, prompt_len, 0, steps, temp, topp, &rng_s)
+        return 0
+
+    let sf_arch: str = "llama"
+    print_cli_banner(ar, cfg, sf_arch.data, has_tok, temp, topp, steps, use_gpu)
+    if prompt_len > 0:
+        print("> ")
+        pos = generate_turn(ar, cfg, emb_w, final_norm, lm_head, layers, tok, prompt_ptr, prompt_len, pos, steps, temp, topp, &rng_s)
+
+    let c_exit: str = "/exit"
+    let c_quit: str = "/quit"
+    let c_help: str = "/help"
+    let c_reset: str = "/reset"
+    let c_clear: str = "/clear"
+    let c_temp: str = "/temp "
+    let c_steps: str = "/steps "
+
+    while true:
+        let line: str = io.input("> ")
+        if not io.has_next() and line.len == 0:
+            break
+        let lp: ptr[u8] = line.data
+        let ll: i64 = line.len
+        while ll > 0 and (lp[ll - 1] == 10_u8 or lp[ll - 1] == 13_u8 or lp[ll - 1] == 32_u8):
+            ll -= 1
+        if ll == 0:
+            continue
+
+        if cstr_eq_lit(lp, ll, c_exit.data, c_exit.len) or cstr_eq_lit(lp, ll, c_quit.data, c_quit.len):
+            print("bye.")
+            break
+        elif cstr_eq_lit(lp, ll, c_help.data, c_help.len):
+            print("Commands:")
+            print("  /help        show this help")
+            print("  /reset       reset KV-cache context")
+            print("  /temp <f>    set sampling temperature (0.0 = greedy)")
+            print("  /steps <n>   set max tokens per turn")
+            print("  /exit        quit")
+            fflush(0 as ptr[u8])
+            continue
+        elif cstr_eq_lit(lp, ll, c_reset.data, c_reset.len) or cstr_eq_lit(lp, ll, c_clear.data, c_clear.len):
+            pos = 0
+            print("[context reset]")
+            fflush(0 as ptr[u8])
+            continue
+        elif cstr_starts_lit(lp, ll, c_temp.data, c_temp.len):
+            temp = parse_f32_cstr(lp + c_temp.len, ll - c_temp.len)
+            print("[temp =", temp, "]")
+            fflush(0 as ptr[u8])
+            continue
+        elif cstr_starts_lit(lp, ll, c_steps.data, c_steps.len):
+            steps = parse_i64_cstr(lp + c_steps.len, ll - c_steps.len)
+            print("[max_steps =", steps, "]")
+            fflush(0 as ptr[u8])
+            continue
+
+        if pos >= cfg.seq_len - 2:
+            print("[context full, resetting KV-cache]")
+            pos = 0
+
+        let cbuf = ar.alloc[u8](ll + 1)
+        for j in 0..ll:
+            cbuf[j] = lp[j]
+        cbuf[ll] = 0_u8
+        pos = generate_turn(ar, cfg, emb_w, final_norm, lm_head, layers, tok, cbuf, ll, pos, steps, temp, topp, &rng_s)
+
+    return 0
+
+# ----------------------------------------------------------------------------
+# GGUF v2/v3 Full Engine (mmap + F32/Q4_K/Q8_0/Q6_K + Qwen2/LLaMA)
+
+struct GGUFTensorInfo:
+    name: ptr[u8]
+    name_len: i64
+    ttype: i32
+    cols: i64
+    rows: i64
+    offset: i64
+    byte_len: i64
+
+struct GGUFLayer:
+    att_norm: ptr[u8]
+    wq: ptr[GGUFTensorInfo]
+    wk: ptr[GGUFTensorInfo]
+    wv: ptr[GGUFTensorInfo]
+    wo: ptr[GGUFTensorInfo]
+    bq: ptr[u8]
+    bk: ptr[u8]
+    bv: ptr[u8]
+    ffn_norm: ptr[u8]
+    w_gate: ptr[GGUFTensorInfo]
+    w_up: ptr[GGUFTensorInfo]
+    w_down: ptr[GGUFTensorInfo]
+    k_cache: ptr[u8]
+    v_cache: ptr[u8]
+
+fn read_u16_le(buf: ptr[u8], off: i64) -> u32:
+    let b0: u32 = buf[off] as u32
+    let b1: u32 = buf[off + 1] as u32
+    return b0 | (b1 << 8_u32)
+
+fn read_f32_le(buf: ptr[u8], off: i64) -> f32:
+    let p = (buf + off) as ptr[f32]
+    return p[0]
+
+fn f16_to_f32_val(h: u32) -> f32:
+    let sign: f64 = 1.0
+    if (h & 0x8000_u32) != 0_u32:
+        sign = -1.0
+    let exp_v: i64 = ((h >> 10_u32) & 0x1F_u32) as i64
+    let mant: f64 = (h & 0x03FF_u32) as f64
+    if exp_v == 0:
+        if mant == 0.0:
+            return 0.0_f32
+        return (sign * 0.00006103515625 * (mant / 1024.0)) as f32
+    elif exp_v == 31:
+        return 0.0_f32
+    let scale: f64 = 1.0
+    let e: i64 = exp_v - 15
+    while e > 0:
+        scale *= 2.0
+        e -= 1
+    while e < 0:
+        scale *= 0.5
+        e += 1
+    return (sign * scale * (1.0 + mant / 1024.0)) as f32
+
+fn tensor_data_ptr(t: ptr[u8]) -> ptr[f32]:
+    let pp = t as ptr[ptr[f32]]
+    return pp[0]
+
+fn ggml_row_bytes(ttype: i32, cols: i64) -> i64:
+    if ttype == 0:
+        return cols * 4
+    elif ttype == 1:
+        return cols * 2
+    elif ttype == 8:
+        return (cols / 32) * 34
+    elif ttype == 12:
+        return (cols / 256) * 144
+    elif ttype == 14:
+        return (cols / 256) * 210
+    return cols * 4
+
+fn dequant_q6_k_row(src: ptr[u8], dst: ptr[f32], cols: i64):
+    let nb: i64 = cols / 256
+    for b in 0..nb:
+        let bp = src + b * 210
+        let h16: u32 = read_u16_le(bp, 208)
+        let d: f32 = f16_to_f32_val(h16)
+        if b == 0:
+            print("dq0 d=", d)
+            fflush(0 as ptr[u8])
+        let y = dst + b * 256
+        for half in 0..2:
+            let ql = bp + half * 64
+            let qh = bp + 128 + half * 32
+            let sc = bp + 192 + half * 8
+            let yh = y + half * 128
+            if b == 0 and half == 0:
+                print("dq0_h0 yh=", yh as i64)
+                fflush(0 as ptr[u8])
+            for l in 0..32:
+                let is_idx: i64 = l / 16
+                let qh_b: u32 = qh[l] as u32
+                let ql_0: u32 = ql[l] as u32
+                let ql_1: u32 = ql[l + 32] as u32
+                let q1: i32 = ((ql_0 & 0x0F_u32) | ((qh_b & 3_u32) << 4_u32)) as i32 - 32
+                let q2: i32 = ((ql_1 & 0x0F_u32) | (((qh_b >> 2_u32) & 3_u32) << 4_u32)) as i32 - 32
+                let q3: i32 = ((ql_0 >> 4_u32) | (((qh_b >> 4_u32) & 3_u32) << 4_u32)) as i32 - 32
+                let q4: i32 = ((ql_1 >> 4_u32) | (((qh_b >> 6_u32) & 3_u32) << 4_u32)) as i32 - 32
+                let s0i: i32 = sc[is_idx] as i32
+                if s0i >= 128:
+                    s0i -= 256
+                let s2i: i32 = sc[is_idx + 2] as i32
+                if s2i >= 128:
+                    s2i -= 256
+                let s4i: i32 = sc[is_idx + 4] as i32
+                if s4i >= 128:
+                    s4i -= 256
+                let s6i: i32 = sc[is_idx + 6] as i32
+                if s6i >= 128:
+                    s6i -= 256
+                let s0: f32 = s0i as f32
+                let s2: f32 = s2i as f32
+                let s4: f32 = s4i as f32
+                let s6: f32 = s6i as f32
+                yh[l]      = d * s0 * (q1 as f32)
+                yh[l + 32] = d * s2 * (q2 as f32)
+                yh[l + 64] = d * s4 * (q3 as f32)
+                yh[l + 96] = d * s6 * (q4 as f32)
+    print("dq_end")
+    fflush(0 as ptr[u8])
+
+fn matmul_q6_k(a: ptr[u8], b_data: ptr[u8], out_features: i64, cols: i64, ar: ptr[mem.Arena]) -> ptr[u8]:
+    let shape = ar.alloc[i64](2)
+    shape[0] = 1
+    shape[1] = out_features
+    let out = f1ux_tensor_create_2d(1, out_features)
+    let x = tensor_data_ptr(a)
+    let y = tensor_data_ptr(out)
+    let nb: i64 = cols / 256
+    let row_b: i64 = nb * 210
+    for r in 0..out_features:
+        let rptr = b_data + r * row_b
+        let sum: f32 = 0.0_f32
+        for b in 0..nb:
+            let bp = rptr + b * 210
+            let d: f32 = f16_to_f32_val(read_u16_le(bp, 208))
+            let xb = ((x as i64) + b * 256 * 4) as ptr[f32]
+            let bsum: f32 = 0.0_f32
+            for half in 0..2:
+                let ql = bp + half * 64
+                let qh = bp + 128 + half * 32
+                let sc = bp + 192 + half * 8
+                let xh = ((xb as i64) + half * 128 * 4) as ptr[f32]
+                for l in 0..32:
+                    let is_idx: i64 = l / 16
+                    let qh_b: u32 = qh[l] as u32
+                    let ql_0: u32 = ql[l] as u32
+                    let ql_1: u32 = ql[l + 32] as u32
+                    let q1: i32 = ((ql_0 & 0x0F_u32) | ((qh_b & 3_u32) << 4_u32)) as i32 - 32
+                    let q2: i32 = ((ql_1 & 0x0F_u32) | (((qh_b >> 2_u32) & 3_u32) << 4_u32)) as i32 - 32
+                    let q3: i32 = ((ql_0 >> 4_u32) | (((qh_b >> 4_u32) & 3_u32) << 4_u32)) as i32 - 32
+                    let q4: i32 = ((ql_1 >> 4_u32) | (((qh_b >> 6_u32) & 3_u32) << 4_u32)) as i32 - 32
+                    let s0i: i32 = sc[is_idx] as i32
+                    if s0i >= 128:
+                        s0i -= 256
+                    let s2i: i32 = sc[is_idx + 2] as i32
+                    if s2i >= 128:
+                        s2i -= 256
+                    let s4i: i32 = sc[is_idx + 4] as i32
+                    if s4i >= 128:
+                        s4i -= 256
+                    let s6i: i32 = sc[is_idx + 6] as i32
+                    if s6i >= 128:
+                        s6i -= 256
+                    let s0: f32 = s0i as f32
+                    let s2: f32 = s2i as f32
+                    let s4: f32 = s4i as f32
+                    let s6: f32 = s6i as f32
+                    bsum += s0 * (q1 as f32) * xh[l] + s2 * (q2 as f32) * xh[l + 32] + s4 * (q3 as f32) * xh[l + 64] + s6 * (q4 as f32) * xh[l + 96]
+            sum += d * bsum
+        y[r] = sum
+    return out
+
+fn gguf_linear(x: ptr[u8], ti: ptr[GGUFTensorInfo], data_base: ptr[u8], ar: ptr[mem.Arena]) -> ptr[u8]:
+    let wptr = data_base + ti.offset
+    if ti.ttype == 12:
+        return f1ux_matmul_q4_k(x, wptr, ti.byte_len, ti.rows)
+    elif ti.ttype == 8:
+        return f1ux_matmul_q8_0(x, wptr, ti.byte_len, ti.rows)
+    elif ti.ttype == 14:
+        return f1ux_matmul_q6_k(x, wptr, ti.byte_len, ti.rows)
+    # Fallback F32 [rows, cols]
+    let out = f1ux_tensor_create_2d(1, ti.rows)
+    let xp = tensor_data_ptr(x)
+    let yp = tensor_data_ptr(out)
+    let wp = wptr as ptr[f32]
+    for r in 0..ti.rows:
+        let row = wp + r * ti.cols
+        let s: f32 = 0.0_f32
+        for c in 0..ti.cols:
+            s += row[c] * xp[c]
+        yp[r] = s
+    return out
+
+fn rope_neox_inplace(t: ptr[u8], n_heads: i64, head_dim: i64, pos: i64, theta: f32):
+    let p = tensor_data_ptr(t)
+    let half: i64 = head_dim / 2
+    let base: f64 = theta as f64
+    for i in 0..half:
+        let freq: f64 = 1.0 / (base ** ((2.0 * (i as f64)) / (head_dim as f64)))
+        let ang: f64 = (pos as f64) * freq
+        let cs: f32 = math.cos(ang) as f32
+        let sn: f32 = math.sin(ang) as f32
+        for h in 0..n_heads:
+            let hp = ((p as i64) + h * head_dim * 4) as ptr[f32]
+            let x0: f32 = hp[i]
+            let x1: f32 = hp[i + half]
+            hp[i]        = x0 * cs - x1 * sn
+            hp[i + half] = x0 * sn + x1 * cs
+
+fn gguf_embedding(ti: ptr[GGUFTensorInfo], data_base: ptr[u8], token_id: i64) -> ptr[u8]:
+    let rbytes = ggml_row_bytes(ti.ttype, ti.cols)
+    let src = data_base + ti.offset + token_id * rbytes
+    if ti.ttype == 14:
+        return f1ux_dequant_q6_k(src, rbytes, 1, ti.cols)
+    elif ti.ttype == 12:
+        return f1ux_dequant_q4_k(src, rbytes, 1, ti.cols)
+    elif ti.ttype == 8:
+        return f1ux_dequant_q8_0(src, rbytes, 1, ti.cols)
+    let out = f1ux_tensor_create_2d(1, ti.cols)
+    let dst = tensor_data_ptr(out)
+    let fp = src as ptr[f32]
+    for i in 0..ti.cols:
+        dst[i] = fp[i]
+    return out
+
+fn gguf_skip_val(buf: ptr[u8], p: ptr[i64], vtype: u32):
+    if vtype == 0_u32 or vtype == 1_u32 or vtype == 7_u32:
+        p[0] += 1
+    elif vtype == 2_u32 or vtype == 3_u32:
+        p[0] += 2
+    elif vtype == 4_u32 or vtype == 5_u32 or vtype == 6_u32:
+        p[0] += 4
+    elif vtype == 10_u32 or vtype == 11_u32 or vtype == 12_u32:
+        p[0] += 8
+    elif vtype == 8_u32:
+        let slen: i64 = read_u64(buf, p[0]) as i64
+        p[0] += 8 + slen
+    elif vtype == 9_u32:
+        let etype: u32 = read_u32(buf, p[0])
+        let alen: i64 = read_u64(buf, p[0] + 4) as i64
+        p[0] += 12
+        for i in 0..alen:
+            gguf_skip_val(buf, p, etype)
+
+fn gguf_decode_gpt2_piece(ar: ptr[mem.Arena], tok_ptr: ptr[u8], tok_len: i64):
+    # Decode GPT-2 / Qwen2 byte-level BPE UTF-8 piece to raw bytes
+    let i: i64 = 0
+    let out = ar.alloc[u8](512)
+    let oi: i64 = 0
+    while i < tok_len and oi < 508:
+        let b0: u32 = tok_ptr[i] as u32
+        let cp: u32 = b0
+        let adv: i64 = 1
+        if (b0 & 0xE0_u32) == 0xC0_u32 and i + 1 < tok_len:
+            cp = ((b0 & 0x1F_u32) << 6_u32) | ((tok_ptr[i + 1] as u32) & 0x3F_u32)
+            adv = 2
+        elif (b0 & 0xF0_u32) == 0xE0_u32 and i + 2 < tok_len:
+            cp = ((b0 & 0x0F_u32) << 12_u32) | (((tok_ptr[i + 1] as u32) & 0x3F_u32) << 6_u32) | ((tok_ptr[i + 2] as u32) & 0x3F_u32)
+            adv = 3
+        elif (b0 & 0xF8_u32) == 0xF0_u32 and i + 3 < tok_len:
+            cp = ((b0 & 0x07_u32) << 18_u32) | (((tok_ptr[i + 1] as u32) & 0x3F_u32) << 12_u32) | (((tok_ptr[i + 2] as u32) & 0x3F_u32) << 6_u32) | ((tok_ptr[i + 3] as u32) & 0x3F_u32)
+            adv = 4
+
+        if cp >= 256_u32 and cp <= 288_u32:
+            out[oi] = (cp - 256_u32) as u8
+            oi += 1
+        elif cp >= 289_u32 and cp <= 322_u32:
+            out[oi] = (cp - 289_u32 + 127_u32) as u8
+            oi += 1
+        elif cp == 323_u32:
+            out[oi] = 173_u8
+            oi += 1
+        elif cp < 256_u32:
+            out[oi] = cp as u8
+            oi += 1
+        else:
+            for k in 0..adv:
+                out[oi] = tok_ptr[i + k]
+                oi += 1
+        i += adv
+    out[oi] = 0_u8
+    f1ux_print_cstr(out)
+
+fn tok_hash(s: ptr[u8], slen: i64) -> u64:
+    let h: u64 = 14695981039346656037_u64
+    for i in 0..slen:
+        h = (h ^ (s[i] as u64)) * 1099511628211_u64
+    return h
+
+fn gguf_find_tok_id(tok_ptrs: ptr[ptr[u8]], tok_lens: ptr[i64], ht_ids: ptr[i32], s: ptr[u8], slen: i64) -> i64:
+    let mask: u64 = 262143_u64
+    let idx: i64 = (tok_hash(s, slen) & mask) as i64
+    while true:
+        let tid: i32 = ht_ids[idx]
+        if tid < 0:
+            return -1
+        if tok_lens[tid] == slen:
+            let p = tok_ptrs[tid]
+            let eq: bool = true
+            for j in 0..slen:
+                if p[j] != s[j]:
+                    eq = false
+                    break
+            if eq:
+                return tid as i64
+        idx = (idx + 1) & 262143
+    return -1
+
+fn gguf_encode_simple(ar: ptr[mem.Arena], tok_ptrs: ptr[ptr[u8]], tok_lens: ptr[i64], ht_ids: ptr[i32], text: ptr[u8], tlen: i64, out_ids: ptr[i64]) -> i64:
+    # Greedy longest-match BPE/vocab encoding on GPT-2 mapped bytes
+    let mapped = ar.alloc[u8](tlen * 2 + 4)
+    let mlen: i64 = 0
+    for i in 0..tlen:
+        let b: u32 = text[i] as u32
+        if (b >= 33_u32 and b <= 126_u32) or (b >= 161_u32 and b <= 172_u32) or (b >= 174_u32 and b <= 255_u32):
+            if b < 128_u32:
+                mapped[mlen] = b as u8
+                mlen += 1
+            else:
+                mapped[mlen] = (0xC0_u32 | (b >> 6_u32)) as u8
+                mapped[mlen + 1] = (0x80_u32 | (b & 0x3F_u32)) as u8
+                mlen += 2
+        else:
+            let cp: u32 = 256_u32 + b
+            if b >= 127_u32 and b <= 160_u32:
+                cp = 289_u32 + (b - 127_u32)
+            elif b == 173_u32:
+                cp = 323_u32
+            mapped[mlen] = (0xC0_u32 | (cp >> 6_u32)) as u8
+            mapped[mlen + 1] = (0x80_u32 | (cp & 0x3F_u32)) as u8
+            mlen += 2
+
+    let cnt: i64 = 0
+    let pos: i64 = 0
+    while pos < mlen:
+        let max_try: i64 = 32
+        if mlen - pos < max_try:
+            max_try = mlen - pos
+        let matched: i64 = -1
+        let match_len: i64 = 1
+        while max_try >= 1:
+            let tid = gguf_find_tok_id(tok_ptrs, tok_lens, ht_ids, mapped + pos, max_try)
+            if tid >= 0:
+                matched = tid
+                match_len = max_try
+                break
+            max_try -= 1
+        if matched >= 0:
+            out_ids[cnt] = matched
+            cnt += 1
+        pos += match_len
+    return cnt
+
+fn fmt_blk_tensor(ar: ptr[mem.Arena], layer: i64, suffix: ptr[u8], slen: i64, out_len: ptr[i64]) -> ptr[u8]:
+    let prefix: str = "blk."
+    let digits = ar.alloc[u8](16)
+    let nd: i64 = 0
+    let v: i64 = layer
+    if v == 0:
+        digits[0] = 48_u8
+        nd = 1
+    else:
+        let tmp = ar.alloc[u8](16)
+        let tn: i64 = 0
+        while v > 0:
+            tmp[tn] = (48 + (v % 10)) as u8
+            v /= 10
+            tn += 1
+        for i in 0..tn:
+            digits[i] = tmp[tn - 1 - i]
+        nd = tn
+    let total: i64 = prefix.len + nd + slen
+    let buf = ar.alloc[u8](total + 1)
+    let p: i64 = 4
+    buf[0] = 98_u8
+    buf[1] = 108_u8
+    buf[2] = 107_u8
+    buf[3] = 46_u8
+    for i in 0..nd:
+        buf[p] = digits[i]
+        p += 1
+    for i in 0..slen:
+        buf[p] = suffix[i]
+        p += 1
+    buf[total] = 0_u8
+    out_len[0] = total
+    return buf
+
+fn gguf_find_tensor_ptr(tlist: ptr[GGUFTensorInfo], n_tens: i64, name: ptr[u8], nlen: i64) -> ptr[GGUFTensorInfo]:
+    for i in 0..n_tens:
+        if tlist[i].name_len == nlen:
+            let p = tlist[i].name
+            let eq: bool = true
+            for j in 0..nlen:
+                if p[j] != name[j]:
+                    eq = false
+                    break
+            if eq:
+                let sz: i64 = sizeof[GGUFTensorInfo]() as i64
+                return ((tlist as i64) + i * sz) as ptr[GGUFTensorInfo]
+    return 0 as ptr[GGUFTensorInfo]
+
+fn gguf_generate_turn(ar: ptr[mem.Arena], cfg: ptr[SFConfig], is_qwen2: bool, use_chatml: bool, emb_ti: ptr[GGUFTensorInfo], out_ti: ptr[GGUFTensorInfo], final_norm: ptr[u8], layers: ptr[GGUFLayer], data_base: ptr[u8], tok_ptrs: ptr[ptr[u8]], tok_lens: ptr[i64], ht_ids: ptr[i32], n_vocab: i64, eos_id: i64, prompt_ptr: ptr[u8], prompt_len: i64, start_pos: i64, max_steps: i64, temp: f32, topp: f32, rng_s: ptr[u64]) -> i64:
+    if use_chatml:
+        clr_gray(ar)
+        print_raw("  thinking...")
+        clr_reset(ar)
+        fflush(0 as ptr[u8])
+    let prompt_ids = ar.alloc[i64](prompt_len * 2 + 32)
+    let n_prompt: i64 = 0
+    if use_chatml and is_qwen2 and n_vocab > 151645:
+        # <|im_start|>user\n
+        let u_lit: str = "user\n"
+        prompt_ids[n_prompt] = 151644
+        n_prompt += 1
+        n_prompt += gguf_encode_simple(ar, tok_ptrs, tok_lens, ht_ids, u_lit.data, u_lit.len, ((prompt_ids as i64) + n_prompt * 8) as ptr[i64])
+        n_prompt += gguf_encode_simple(ar, tok_ptrs, tok_lens, ht_ids, prompt_ptr, prompt_len, ((prompt_ids as i64) + n_prompt * 8) as ptr[i64])
+        # <|im_end|>\n<|im_start|>assistant\n
+        let a_lit: str = "\n"
+        let asst_lit: str = "assistant\n"
+        prompt_ids[n_prompt] = 151645
+        n_prompt += 1
+        n_prompt += gguf_encode_simple(ar, tok_ptrs, tok_lens, ht_ids, a_lit.data, a_lit.len, ((prompt_ids as i64) + n_prompt * 8) as ptr[i64])
+        prompt_ids[n_prompt] = 151644
+        n_prompt += 1
+        n_prompt += gguf_encode_simple(ar, tok_ptrs, tok_lens, ht_ids, asst_lit.data, asst_lit.len, ((prompt_ids as i64) + n_prompt * 8) as ptr[i64])
+    else:
+        if n_vocab > 0 and prompt_len > 0:
+            n_prompt = gguf_encode_simple(ar, tok_ptrs, tok_lens, ht_ids, prompt_ptr, prompt_len, prompt_ids)
+    if n_prompt == 0:
+        prompt_ids[0] = 1
+        n_prompt = 1
+
+    let pos: i64 = start_pos
+    let end_pos: i64 = start_pos + max_steps
+    if end_pos > cfg.seq_len:
+        end_pos = cfg.seq_len
+
+    let token: i64 = prompt_ids[0]
+    let p_idx: i64 = 0
+    let gen_count: i64 = 0
+    let t_start: i64 = 0
+
+    while pos < end_pos:
+        let x = gguf_embedding(emb_ti, data_base, token)
+        for l in 0..cfg.n_layers:
+            let xn = f1ux_rms_norm_new(x, layers[l].att_norm, cfg.rms_eps)
+            let q = gguf_linear(xn, layers[l].wq, data_base, ar)
+            let k = gguf_linear(xn, layers[l].wk, data_base, ar)
+            let v = gguf_linear(xn, layers[l].wv, data_base, ar)
+
+            if (layers[l].bq as i64) != 0:
+                let qb = f1ux_tensor_add_new(q, layers[l].bq)
+                f1ux_tensor_destroy(q)
+                q = qb
+            if (layers[l].bk as i64) != 0:
+                let kb = f1ux_tensor_add_new(k, layers[l].bk)
+                f1ux_tensor_destroy(k)
+                k = kb
+            if (layers[l].bv as i64) != 0:
+                let vb = f1ux_tensor_add_new(v, layers[l].bv)
+                f1ux_tensor_destroy(v)
+                v = vb
+
+            let qh = f1ux_tensor_reshape_2d(q, cfg.n_heads, cfg.head_dim)
+            let kh = f1ux_tensor_reshape_2d(k, cfg.n_kv_heads, cfg.head_dim)
+            let qr = 0 as ptr[u8]
+            let kr = 0 as ptr[u8]
+            if is_qwen2:
+                qr = f1ux_rope_neox_new(qh, pos, cfg.rope_theta)
+                kr = f1ux_rope_neox_new(kh, pos, cfg.rope_theta)
+            else:
+                qr = f1ux_rope_new(qh, pos, cfg.rope_theta)
+                kr = f1ux_rope_new(kh, pos, cfg.rope_theta)
+            f1ux_tensor_destroy(q)
+            f1ux_tensor_destroy(k)
+            f1ux_tensor_destroy(qh)
+            f1ux_tensor_destroy(kh)
+            q = f1ux_tensor_reshape_2d(qr, 1, cfg.dim)
+            k = f1ux_tensor_reshape_2d(kr, 1, cfg.kv_dim)
+            f1ux_tensor_destroy(qr)
+            f1ux_tensor_destroy(kr)
+
+            f1ux_kv_cache_update(layers[l].k_cache, pos, k)
+            f1ux_kv_cache_update(layers[l].v_cache, pos, v)
+
+            let attn = f1ux_attention_step(q, layers[l].k_cache, layers[l].v_cache, pos, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim)
+            let attn_proj = gguf_linear(attn, layers[l].wo, data_base, ar)
+            let x_mid = f1ux_tensor_add_new(x, attn_proj)
+
+            f1ux_tensor_destroy(xn)
+            f1ux_tensor_destroy(q)
+            f1ux_tensor_destroy(k)
+            f1ux_tensor_destroy(v)
+            f1ux_tensor_destroy(attn)
+            f1ux_tensor_destroy(attn_proj)
+            f1ux_tensor_destroy(x)
+
+            let xn2 = f1ux_rms_norm_new(x_mid, layers[l].ffn_norm, cfg.rms_eps)
+            let g_lin = gguf_linear(xn2, layers[l].w_gate, data_base, ar)
+            let g_act = f1ux_silu_new(g_lin)
+            let u_lin = gguf_linear(xn2, layers[l].w_up, data_base, ar)
+            let swiglu = f1ux_tensor_mul_new(g_act, u_lin)
+            let ffn_out = gguf_linear(swiglu, layers[l].w_down, data_base, ar)
+            x = f1ux_tensor_add_new(x_mid, ffn_out)
+
+            f1ux_tensor_destroy(xn2)
+            f1ux_tensor_destroy(g_lin)
+            f1ux_tensor_destroy(g_act)
+            f1ux_tensor_destroy(u_lin)
+            f1ux_tensor_destroy(swiglu)
+            f1ux_tensor_destroy(ffn_out)
+            f1ux_tensor_destroy(x_mid)
+
+        let xf = f1ux_rms_norm_new(x, final_norm, cfg.rms_eps)
+        f1ux_tensor_destroy(x)
+        let next: i64 = 0
+        p_idx += 1
+        if p_idx < n_prompt:
+            f1ux_tensor_destroy(xf)
+            next = prompt_ids[p_idx]
+        else:
+            let logits = gguf_linear(xf, out_ti, data_base, ar)
+            f1ux_tensor_destroy(xf)
+            if temp <= 0.0_f32:
+                next = f1ux_tensor_argmax(logits)
+            else:
+                let scaled = f1ux_tensor_scale_new(logits, 1.0_f32 / temp)
+                let probs = f1ux_softmax_rows_new(scaled)
+                next = sample_probs_tensor(probs, cfg.vocab_size, topp, rng_s)
+                f1ux_tensor_destroy(scaled)
+                f1ux_tensor_destroy(probs)
+            f1ux_tensor_destroy(logits)
+
+        pos += 1
+        if p_idx >= n_prompt:
+            if p_idx == n_prompt:
+                if use_chatml:
+                    clear_line_cr(ar)
+                    clr_cyan(ar)
+                    print_raw("  llama > ")
+                    clr_reset(ar)
+                else:
+                    print_raw(" ")
+                fflush(0 as ptr[u8])
+            if next == eos_id or next == 151643 or next == 151645:
+                break
+            if next >= 0 and next < n_vocab:
+                gguf_decode_gpt2_piece(ar, tok_ptrs[next], tok_lens[next])
+            else:
+                print_raw("[", next, "]")
+            fflush(0 as ptr[u8])
+            gen_count += 1
+            if t_start == 0:
+                t_start = clock()
+        token = next
+
+    print("")
+    if gen_count > 1:
+        let elapsed_ms: i64 = clock() - t_start
+        if elapsed_ms > 0:
+            let tok_s: f64 = ((gen_count - 1) as f64) * 1000.0 / (elapsed_ms as f64)
+            clr_gray(ar)
+            print("  [", gen_count, "tok |", tok_s, "tok/s | ctx", pos, "/", cfg.seq_len, "]")
+            clr_reset(ar)
+    fflush(0 as ptr[u8])
+    return pos
+
+fn run_gguf(ar: ptr[mem.Arena], path: ptr[u8], prompt_ptr: ptr[u8], prompt_len: i64, steps: i64, temp: f32, topp: f32, seed: u64, interactive: bool, use_gpu: bool) -> i32:
+    let gguf_len: i64 = 0
+    let buf = read_bin_file(ar, path, &gguf_len)
+    if (buf as i64) == 0 or gguf_len < 24:
+        print("Error: failed to read GGUF file")
+        return 1
+
+    let ver = read_u32(buf, 4)
+    let n_tens: i64 = read_u64(buf, 8) as i64
+    let n_kv: i64 = read_u64(buf, 16) as i64
+
+    let cfg = ar.alloc[SFConfig](1)
+    cfg.dim = 2048
+    cfg.hidden_dim = 5504
+    cfg.n_layers = 1
+    cfg.n_heads = 16
+    cfg.n_kv_heads = 16
+    cfg.vocab_size = 32000
+    cfg.seq_len = 2048
+    cfg.rms_eps = 0.00001_f32
+    cfg.rope_theta = 10000.0_f32
+
+    let is_qwen2: bool = false
+    let eos_id: i64 = 2
+    let tok_ptrs: ptr[ptr[u8]] = 0 as ptr[ptr[u8]]
+    let tok_lens: ptr[i64] = 0 as ptr[i64]
+    let n_vocab: i64 = 0
+
+    let p: i64 = 24
+    let k_arch: str = "general.architecture"
+    let k_qwen: str = "qwen2"
+    let k_toks: str = "tokenizer.ggml.tokens"
+    let k_eos: str = "tokenizer.ggml.eos_token_id"
+    let s_bc: str = ".block_count"
+    let s_el: str = ".embedding_length"
+    let s_ff: str = ".feed_forward_length"
+    let s_hc: str = ".attention.head_count"
+    let s_hk: str = ".attention.head_count_kv"
+    let s_cl: str = ".context_length"
+    let s_rf: str = ".rope.freq_base"
+    let s_ep: str = ".attention.layer_norm_rms_epsilon"
+
+    for i in 0..n_kv:
+        let klen: i64 = read_u64(buf, p) as i64
+        let kptr = buf + p + 8
+        p += 8 + klen
+        let vtype: u32 = read_u32(buf, p)
+        p += 4
+
+        if cstr_eq_lit(kptr, klen, k_arch.data, k_arch.len) and vtype == 8_u32:
+            let vlen: i64 = read_u64(buf, p) as i64
+            if cstr_eq_lit(buf + p + 8, vlen, k_qwen.data, k_qwen.len):
+                is_qwen2 = true
+            p += 8 + vlen
+        elif cstr_eq_lit(kptr, klen, k_toks.data, k_toks.len) and vtype == 9_u32:
+            let etype: u32 = read_u32(buf, p)
+            n_vocab = read_u64(buf, p + 4) as i64
+            cfg.vocab_size = n_vocab
+            p += 12
+            tok_ptrs = ar.alloc[ptr[u8]](n_vocab)
+            tok_lens = ar.alloc[i64](n_vocab)
+            for t in 0..n_vocab:
+                let slen: i64 = read_u64(buf, p) as i64
+                tok_ptrs[t] = buf + p + 8
+                tok_lens[t] = slen
+                p += 8 + slen
+        elif cstr_eq_lit(kptr, klen, k_eos.data, k_eos.len) and (vtype == 4_u32 or vtype == 5_u32):
+            eos_id = read_u32(buf, p) as i64
+            p += 4
+        elif klen > s_bc.len and cstr_eq_lit(kptr + klen - s_bc.len, s_bc.len, s_bc.data, s_bc.len):
+            cfg.n_layers = read_u32(buf, p) as i64
+            p += 4
+        elif klen > s_el.len and cstr_eq_lit(kptr + klen - s_el.len, s_el.len, s_el.data, s_el.len):
+            cfg.dim = read_u32(buf, p) as i64
+            p += 4
+        elif klen > s_ff.len and cstr_eq_lit(kptr + klen - s_ff.len, s_ff.len, s_ff.data, s_ff.len):
+            cfg.hidden_dim = read_u32(buf, p) as i64
+            p += 4
+        elif klen > s_hc.len and cstr_eq_lit(kptr + klen - s_hc.len, s_hc.len, s_hc.data, s_hc.len):
+            cfg.n_heads = read_u32(buf, p) as i64
+            p += 4
+        elif klen > s_hk.len and cstr_eq_lit(kptr + klen - s_hk.len, s_hk.len, s_hk.data, s_hk.len):
+            cfg.n_kv_heads = read_u32(buf, p) as i64
+            p += 4
+        elif klen > s_cl.len and cstr_eq_lit(kptr + klen - s_cl.len, s_cl.len, s_cl.data, s_cl.len):
+            cfg.seq_len = read_u32(buf, p) as i64
+            p += 4
+        elif klen > s_rf.len and cstr_eq_lit(kptr + klen - s_rf.len, s_rf.len, s_rf.data, s_rf.len):
+            cfg.rope_theta = read_f32_le(buf, p)
+            p += 4
+        elif klen > s_ep.len and cstr_eq_lit(kptr + klen - s_ep.len, s_ep.len, s_ep.data, s_ep.len):
+            cfg.rms_eps = read_f32_le(buf, p)
+            p += 4
+        else:
+            gguf_skip_val(buf, &p, vtype)
+
+    cfg.head_dim = cfg.dim / cfg.n_heads
+    cfg.kv_dim = cfg.n_kv_heads * cfg.head_dim
+    if cfg.seq_len > 2048:
+        cfg.seq_len = 2048
+
+    let tlist = ar.alloc[GGUFTensorInfo](n_tens)
+    for i in 0..n_tens:
+        let nlen: i64 = read_u64(buf, p) as i64
+        tlist[i].name = buf + p + 8
+        tlist[i].name_len = nlen
+        p += 8 + nlen
+        let nd: i64 = read_u32(buf, p) as i64
+        p += 4
+        let d0: i64 = read_u64(buf, p) as i64
+        let d1: i64 = 1
+        if nd > 1:
+            d1 = read_u64(buf, p + 8) as i64
+        p += nd * 8
+        let tt: i32 = read_u32(buf, p) as i32
+        let off: i64 = read_u64(buf, p + 4) as i64
+        p += 12
+        tlist[i].ttype = tt
+        tlist[i].cols = d0
+        tlist[i].rows = d1
+        tlist[i].offset = off
+        tlist[i].byte_len = d1 * ggml_row_bytes(tt, d0)
+
+    # Align data_base to 32 bytes
+    let data_off: i64 = ((p + 31) / 32) * 32
+    let data_base = buf + data_off
+
+    let n_emb: str = "token_embd.weight"
+    let n_out: str = "output.weight"
+    let n_nrm: str = "output_norm.weight"
+    let emb_ti = gguf_find_tensor_ptr(tlist, n_tens, n_emb.data, n_emb.len)
+    if (emb_ti as i64) == 0:
+        print("Error: token_embd.weight not found in GGUF")
+        return 1
+    let out_ti = gguf_find_tensor_ptr(tlist, n_tens, n_out.data, n_out.len)
+    if (out_ti as i64) == 0:
+        out_ti = emb_ti
+    let norm_ti = gguf_find_tensor_ptr(tlist, n_tens, n_nrm.data, n_nrm.len)
+    let norm_shape = ar.alloc[i64](1)
+    norm_shape[0] = cfg.dim
+    let final_norm: ptr[u8] = 0 as ptr[u8]
+    if (norm_ti as i64) != 0:
+        final_norm = f1ux_tensor_from_data(1, norm_shape, (data_base + norm_ti.offset) as ptr[f32])
+    else:
+        print("Error: output_norm.weight not found")
+        return 1
+
+    let s_an: str = ".attn_norm.weight"
+    let s_wq: str = ".attn_q.weight"
+    let s_wk: str = ".attn_k.weight"
+    let s_wv: str = ".attn_v.weight"
+    let s_wo: str = ".attn_output.weight"
+    let s_bq: str = ".attn_q.bias"
+    let s_bk: str = ".attn_k.bias"
+    let s_bv: str = ".attn_v.bias"
+    let s_fn: str = ".ffn_norm.weight"
+    let s_wg: str = ".ffn_gate.weight"
+    let s_wu: str = ".ffn_up.weight"
+    let s_wd: str = ".ffn_down.weight"
+
+    let layers = ar.alloc[GGUFLayer](cfg.n_layers)
+    let b_shape = ar.alloc[i64](1)
+    for l in 0..cfg.n_layers:
+        let nl: i64 = 0
+        let nm = fmt_blk_tensor(ar, l, s_an.data, s_an.len, &nl)
+        let tmp_ti = gguf_find_tensor_ptr(tlist, n_tens, nm, nl)
+        if (tmp_ti as i64) == 0:
+            print("Error: missing tensor in GGUF l=", l, "nl=", nl)
+            f1ux_print_cstr(nm)
+            print("")
+            return 1
+        layers[l].att_norm = f1ux_tensor_from_data(1, norm_shape, (data_base + tmp_ti.offset) as ptr[f32])
+
+        nm = fmt_blk_tensor(ar, l, s_wq.data, s_wq.len, &nl)
+        layers[l].wq = gguf_find_tensor_ptr(tlist, n_tens, nm, nl)
+        nm = fmt_blk_tensor(ar, l, s_wk.data, s_wk.len, &nl)
+        layers[l].wk = gguf_find_tensor_ptr(tlist, n_tens, nm, nl)
+        nm = fmt_blk_tensor(ar, l, s_wv.data, s_wv.len, &nl)
+        layers[l].wv = gguf_find_tensor_ptr(tlist, n_tens, nm, nl)
+        nm = fmt_blk_tensor(ar, l, s_wo.data, s_wo.len, &nl)
+        layers[l].wo = gguf_find_tensor_ptr(tlist, n_tens, nm, nl)
+
+        nm = fmt_blk_tensor(ar, l, s_bq.data, s_bq.len, &nl)
+        tmp_ti = gguf_find_tensor_ptr(tlist, n_tens, nm, nl)
+        if (tmp_ti as i64) != 0:
+            b_shape[0] = tmp_ti.cols
+            layers[l].bq = f1ux_tensor_from_data(1, b_shape, (data_base + tmp_ti.offset) as ptr[f32])
+        else:
+            layers[l].bq = 0 as ptr[u8]
+
+        nm = fmt_blk_tensor(ar, l, s_bk.data, s_bk.len, &nl)
+        tmp_ti = gguf_find_tensor_ptr(tlist, n_tens, nm, nl)
+        if (tmp_ti as i64) != 0:
+            b_shape[0] = tmp_ti.cols
+            layers[l].bk = f1ux_tensor_from_data(1, b_shape, (data_base + tmp_ti.offset) as ptr[f32])
+        else:
+            layers[l].bk = 0 as ptr[u8]
+
+        nm = fmt_blk_tensor(ar, l, s_bv.data, s_bv.len, &nl)
+        tmp_ti = gguf_find_tensor_ptr(tlist, n_tens, nm, nl)
+        if (tmp_ti as i64) != 0:
+            b_shape[0] = tmp_ti.cols
+            layers[l].bv = f1ux_tensor_from_data(1, b_shape, (data_base + tmp_ti.offset) as ptr[f32])
+        else:
+            layers[l].bv = 0 as ptr[u8]
+
+        nm = fmt_blk_tensor(ar, l, s_fn.data, s_fn.len, &nl)
+        tmp_ti = gguf_find_tensor_ptr(tlist, n_tens, nm, nl)
+        if (tmp_ti as i64) == 0:
+            print("Error: missing ffn_norm in GGUF")
+            return 1
+        layers[l].ffn_norm = f1ux_tensor_from_data(1, norm_shape, (data_base + tmp_ti.offset) as ptr[f32])
+
+        nm = fmt_blk_tensor(ar, l, s_wg.data, s_wg.len, &nl)
+        layers[l].w_gate = gguf_find_tensor_ptr(tlist, n_tens, nm, nl)
+        nm = fmt_blk_tensor(ar, l, s_wu.data, s_wu.len, &nl)
+        layers[l].w_up = gguf_find_tensor_ptr(tlist, n_tens, nm, nl)
+        nm = fmt_blk_tensor(ar, l, s_wd.data, s_wd.len, &nl)
+        layers[l].w_down = gguf_find_tensor_ptr(tlist, n_tens, nm, nl)
+
+        layers[l].k_cache = f1ux_tensor_create_2d(cfg.seq_len, cfg.kv_dim)
+        layers[l].v_cache = f1ux_tensor_create_2d(cfg.seq_len, cfg.kv_dim)
+
+    if steps <= 0 or steps > cfg.seq_len:
+        steps = cfg.seq_len
+
+    let ht_ids = ar.alloc[i32](262144)
+    for i in 0..262144:
+        ht_ids[i] = -1
+    if n_vocab > 0:
+        for t in 0..n_vocab:
+            let idx: i64 = (tok_hash(tok_ptrs[t], tok_lens[t]) & 262143_u64) as i64
+            while ht_ids[idx] >= 0:
+                idx = (idx + 1) & 262143
+            ht_ids[idx] = t as i32
+
+    let rng_s: u64 = seed
+    let pos: i64 = 0
+
+    if not interactive and prompt_len > 0:
+        print("llama.f1x [GGUF v", ver, "]: dim=", cfg.dim, "layers=", cfg.n_layers, "heads=", cfg.n_heads, "kv=", cfg.n_kv_heads, "qwen2=", is_qwen2)
+        fflush(0 as ptr[u8])
+        gguf_generate_turn(ar, cfg, is_qwen2, false, emb_ti, out_ti, final_norm, layers, data_base, tok_ptrs, tok_lens, ht_ids, n_vocab, eos_id, prompt_ptr, prompt_len, 0, steps, temp, topp, &rng_s)
+        return 0
+
+    let arch_q: str = "qwen2"
+    let arch_l: str = "llama"
+    let arch_p: ptr[u8] = arch_l.data
+    if is_qwen2:
+        arch_p = arch_q.data
+    print_cli_banner(ar, cfg, arch_p, n_vocab > 0, temp, topp, steps, use_gpu)
+    if prompt_len > 0:
+        pos = gguf_generate_turn(ar, cfg, is_qwen2, true, emb_ti, out_ti, final_norm, layers, data_base, tok_ptrs, tok_lens, ht_ids, n_vocab, eos_id, prompt_ptr, prompt_len, pos, steps, temp, topp, &rng_s)
+
+    let c_exit: str = "/exit"
+    let c_quit: str = "/quit"
+    let c_help: str = "/help"
+    let c_info: str = "/info"
+    let c_gpu: str = "/gpu"
+    let c_cpu: str = "/cpu"
+    let c_reset: str = "/reset"
+    let c_clear: str = "/clear"
+    let c_temp: str = "/temp "
+    let c_steps: str = "/steps "
+    let d_auto: str = "auto"
+    let d_cpu: str = "cpu"
+    let p_in: str = "  you > "
+
+    while true:
+        clr_green(ar)
+        let line: str = io.input(p_in)
+        clr_reset(ar)
+        if not io.has_next() and line.len == 0:
+            break
+        let lp: ptr[u8] = line.data
+        let ll: i64 = line.len
+        while ll > 0 and (lp[ll - 1] == 10_u8 or lp[ll - 1] == 13_u8 or lp[ll - 1] == 32_u8):
+            ll -= 1
+        if ll == 0:
+            continue
+
+        if cstr_eq_lit(lp, ll, c_exit.data, c_exit.len) or cstr_eq_lit(lp, ll, c_quit.data, c_quit.len):
+            clr_gray(ar)
+            print("  bye.")
+            clr_reset(ar)
+            break
+        elif cstr_eq_lit(lp, ll, c_help.data, c_help.len):
+            print_chat_help(ar)
+            continue
+        elif cstr_eq_lit(lp, ll, c_info.data, c_info.len):
+            clr_gray(ar)
+            if use_gpu:
+                print("  device: cuda | temp:", temp, "| steps:", steps, "| ctx:", pos, "/", cfg.seq_len)
+            else:
+                print("  device: cpu | temp:", temp, "| steps:", steps, "| ctx:", pos, "/", cfg.seq_len)
+            clr_reset(ar)
+            fflush(0 as ptr[u8])
+            continue
+        elif cstr_eq_lit(lp, ll, c_gpu.data, c_gpu.len):
+            if f1ux_ml_has_cuda():
+                f1ux_ml_set_device(d_auto.data)
+                use_gpu = true
+                clr_green(ar)
+                print("  [switched to CUDA GPU]")
+            else:
+                clr_yellow(ar)
+                print("  [CUDA not available]")
+            clr_reset(ar)
+            fflush(0 as ptr[u8])
+            continue
+        elif cstr_eq_lit(lp, ll, c_cpu.data, c_cpu.len):
+            f1ux_ml_set_device(d_cpu.data)
+            use_gpu = false
+            clr_yellow(ar)
+            print("  [switched to CPU AVX2]")
+            clr_reset(ar)
+            fflush(0 as ptr[u8])
+            continue
+        elif cstr_eq_lit(lp, ll, c_reset.data, c_reset.len) or cstr_eq_lit(lp, ll, c_clear.data, c_clear.len):
+            pos = 0
+            clr_gray(ar)
+            print("  [context cleared]")
+            clr_reset(ar)
+            fflush(0 as ptr[u8])
+            continue
+        elif cstr_starts_lit(lp, ll, c_temp.data, c_temp.len):
+            temp = parse_f32_cstr(lp + c_temp.len, ll - c_temp.len)
+            clr_gray(ar)
+            print("  [temp =", temp, "]")
+            clr_reset(ar)
+            fflush(0 as ptr[u8])
+            continue
+        elif cstr_starts_lit(lp, ll, c_steps.data, c_steps.len):
+            steps = parse_i64_cstr(lp + c_steps.len, ll - c_steps.len)
+            clr_gray(ar)
+            print("  [max_steps =", steps, "]")
+            clr_reset(ar)
+            fflush(0 as ptr[u8])
+            continue
+
+        if pos >= cfg.seq_len - 2:
+            pos = 0
+        let cbuf = ar.alloc[u8](ll + 1)
+        for j in 0..ll:
+            cbuf[j] = lp[j]
+        cbuf[ll] = 0_u8
+        pos = gguf_generate_turn(ar, cfg, is_qwen2, true, emb_ti, out_ti, final_norm, layers, data_base, tok_ptrs, tok_lens, ht_ids, n_vocab, eos_id, cbuf, ll, pos, steps, temp, topp, &rng_s)
+
+    return 0
+
+# ----------------------------------------------------------------------------
+# CLI Entry Point
+
+fn print_usage():
+    print("llama.f1x — LLaMA inference runtime in F1ux (AVX2/FMA)")
+    print("Usage: llama <model.safetensors | model.gguf> [options]")
+    print("Options:")
+    print("  -t <path>    tokenizer.json path (default: <dir>/tokenizer.json)")
+    print("  -p <text>    single-turn prompt (omit for interactive CLI chat)")
+    print("  -i           force interactive CLI chat after initial prompt")
+    print("  -n <int>     max tokens per turn (default: 64)")
+    print("  --temp <f>   temperature, 0.0 = greedy (default: 0.8)")
+    print("  --topp <f>   top-p nucleus sampling (default: 0.9)")
+    print("  --seed <int> RNG seed (default: 1337)")
+    print("  --gpu        enable CUDA/ROCm GPU acceleration if available")
+
+fn main() -> i32:
+    enable_ansi_console()
+    let arena = mem.arena_create(64 * 1024 * 1024)
+    defer arena.destroy()
+
+    let arg_ptrs = arena.alloc[ptr[u8]](64)
+    let arg_lens = arena.alloc[i64](64)
+    let argc: i64 = parse_cmdline(arena, arg_ptrs, arg_lens, 64)
+    if argc < 2:
+        print_usage()
+        return 0
+
+    let model_path: ptr[u8] = arg_ptrs[1]
+    let model_len: i64 = arg_lens[1]
+    let tok_path: ptr[u8] = 0 as ptr[u8]
+    let prompt_ptr: ptr[u8] = 0 as ptr[u8]
+    let prompt_len: i64 = 0
+    let steps: i64 = 64
+    let temp: f32 = 0.8_f32
+    let topp: f32 = 0.9_f32
+    let seed: u64 = 1337_u64
+    let interactive: bool = false
+    let use_gpu: bool = false
+
+    let i: i64 = 2
+    while i < argc:
+        let a: ptr[u8] = arg_ptrs[i]
+        let alen: i64 = arg_lens[i]
+        if alen == 2 and a[0] == 45_u8 and a[1] == 116_u8 and i + 1 < argc:
+            tok_path = arg_ptrs[i + 1]
+            i += 2
+        elif alen == 2 and a[0] == 45_u8 and a[1] == 112_u8 and i + 1 < argc:
+            prompt_ptr = arg_ptrs[i + 1]
+            prompt_len = arg_lens[i + 1]
+            i += 2
+        elif alen == 2 and a[0] == 45_u8 and a[1] == 105_u8:
+            interactive = true
+            i += 1
+        elif alen == 5 and a[0] == 45_u8 and a[1] == 45_u8 and a[2] == 103_u8 and a[3] == 112_u8 and a[4] == 117_u8:
+            use_gpu = true
+            i += 1
+        elif alen == 2 and a[0] == 45_u8 and a[1] == 110_u8 and i + 1 < argc:
+            steps = parse_i64_cstr(arg_ptrs[i + 1], arg_lens[i + 1])
+            i += 2
+        elif alen == 6 and a[0] == 45_u8 and a[1] == 45_u8 and a[2] == 116_u8 and a[3] == 101_u8 and i + 1 < argc:
+            temp = parse_f32_cstr(arg_ptrs[i + 1], arg_lens[i + 1])
+            i += 2
+        elif alen == 6 and a[0] == 45_u8 and a[1] == 45_u8 and a[2] == 116_u8 and a[3] == 111_u8 and i + 1 < argc:
+            topp = parse_f32_cstr(arg_ptrs[i + 1], arg_lens[i + 1])
+            i += 2
+        elif alen == 6 and a[0] == 45_u8 and a[1] == 45_u8 and a[2] == 115_u8 and a[3] == 101_u8 and i + 1 < argc:
+            seed = parse_i64_cstr(arg_ptrs[i + 1], arg_lens[i + 1]) as u64
+            i += 2
+        else:
+            i += 1
+
+    if use_gpu:
+        let dev_lit: str = "auto"
+        f1ux_ml_set_device(dev_lit.data)
+        if f1ux_ml_has_cuda():
+            print("GPU: CUDA enabled")
+        else:
+            print("GPU: CUDA/ROCm not available, using CPU")
+            use_gpu = false
+
+    if not f1ux_file_exists(model_path):
+        print("Error: model file not found:")
+        f1ux_print_cstr(model_path)
+        print("")
+        return 1
+
+    if is_safetensors_ext(model_path, model_len):
+        return run_safetensors(arena, model_path, model_len, tok_path, prompt_ptr, prompt_len, steps, temp, topp, seed, interactive, use_gpu)
+
+    let raw_len: i64 = 0
+    let raw_buf = read_file_head(arena, model_path, 64, &raw_len)
+    if raw_len >= 4 and raw_buf[0] == 71_u8 and raw_buf[1] == 71_u8 and raw_buf[2] == 85_u8 and raw_buf[3] == 70_u8:
+        return run_gguf(arena, model_path, prompt_ptr, prompt_len, steps, temp, topp, seed, interactive, use_gpu)
+
+    print("Unsupported model format. Expected .safetensors or .gguf")
+    return 1
