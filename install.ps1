@@ -1,8 +1,7 @@
 $ErrorActionPreference = "Stop"
 
 $Repo = "hecan3d/llama.f1x"
-$Branch = "main"
-$Url = "https://raw.githubusercontent.com/$Repo/$Branch/dist/llama-windows-x64.exe"
+$Url = "https://github.com/$Repo/releases/latest/download/llama-windows-x64.exe"
 
 $InstallDir = Join-Path $env:LOCALAPPDATA "llama.f1x\bin"
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null

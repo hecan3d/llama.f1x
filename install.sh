@@ -2,8 +2,7 @@
 set -eu
 
 REPO="hecan3d/llama.f1x"
-BRANCH="main"
-BASE_URL="https://raw.githubusercontent.com/${REPO}/${BRANCH}/dist"
+BASE_URL="https://github.com/${REPO}/releases/latest/download"
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"
