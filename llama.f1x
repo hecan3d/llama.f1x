@@ -26,6 +26,21 @@ extern "c":
     fn f1ux_matmul_q4_k(a: ptr[u8], b_data: ptr[u8], b_bytes: i64, out_features: i64) -> ptr[u8]
     fn f1ux_matmul_q6_k(a: ptr[u8], b_data: ptr[u8], b_bytes: i64, out_features: i64) -> ptr[u8]
     fn f1ux_rope_neox_new(x: ptr[u8], pos: i64, theta: f32) -> ptr[u8]
+    fn f1ux_rms_norm_into(x: ptr[u8], weight: ptr[u8], eps: f32, out: ptr[u8])
+    fn f1ux_silu_mul_into(gate: ptr[u8], up: ptr[u8], out: ptr[u8])
+    fn f1ux_tensor_add_inplace(a: ptr[u8], b: ptr[u8])
+    fn f1ux_rope_inplace(x: ptr[u8], pos: i64, theta: f32)
+    fn f1ux_rope_neox_inplace(x: ptr[u8], pos: i64, theta: f32)
+    fn f1ux_softmax_rows_inplace(x: ptr[u8])
+    fn f1ux_matmul_q8_0_into(a: ptr[u8], b_data: ptr[u8], b_bytes: i64, out_features: i64, out: ptr[u8])
+    fn f1ux_matmul_q4_k_into(a: ptr[u8], b_data: ptr[u8], b_bytes: i64, out_features: i64, out: ptr[u8])
+    fn f1ux_matmul_q6_k_into(a: ptr[u8], b_data: ptr[u8], b_bytes: i64, out_features: i64, out: ptr[u8])
+    fn f1ux_attention_step_into(q: ptr[u8], k_cache: ptr[u8], v_cache: ptr[u8], pos: i64, num_q_heads: i64, num_kv_heads: i64, head_dim: i64, out: ptr[u8])
+    fn f1ux_ml_to_cpu(t: ptr[u8])
+    fn f1ux_mmap_open(path: ptr[u8]) -> ptr[u8]
+    fn f1ux_mmap_close(mf: ptr[u8])
+    fn f1ux_mmap_data(mf: ptr[u8]) -> ptr[u8]
+    fn f1ux_mmap_size(mf: ptr[u8]) -> i64
     fn f1ux_ml_has_cuda() -> bool
     fn f1ux_ml_set_device(name: ptr[u8]) -> bool
     fn f1ux_ml_device() -> str
@@ -327,6 +342,7 @@ fn load_sf_transposed(sf_path: ptr[u8], name: ptr[u8]) -> ptr[u8]:
     return tr
 
 fn sample_probs_tensor(probs: ptr[u8], vocab_size: i64, topp: f32, rng: ptr[u64]) -> i64:
+    f1ux_ml_to_cpu(probs)
     let s: u64 = rng[0]
     s = s ^ (s >> 12_u64)
     s = s ^ (s << 25_u64)
@@ -438,6 +454,7 @@ fn print_cli_banner(ar: ptr[mem.Arena], cfg: ptr[SFConfig], arch_name: ptr[u8], 
     print("  cfg : temp=", temp, "| top_p=", topp, "| max_steps=", steps, "| ctx=", cfg.seq_len)
     print("  cmds: /help  /info  /reset  /temp <f>  /steps <n>  /gpu  /cpu  /exit")
     clr_reset(ar)
+
     print("")
     fflush(0 as ptr[u8])
 
@@ -476,73 +493,64 @@ fn generate_turn(ar: ptr[mem.Arena], cfg: ptr[SFConfig], emb_w: ptr[u8], final_n
     let gen_count: i64 = 0
     let t_start: i64 = 0
 
+    let xn = f1ux_tensor_create_2d(1, cfg.dim)
+    let attn_buf = f1ux_tensor_create_2d(1, cfg.dim)
+    let g_buf = f1ux_tensor_create_2d(1, cfg.hidden_dim)
+
     while pos < end_pos:
         let x = f1ux_embedding_new(emb_w, token)
         for l in 0..cfg.n_layers:
-            let xn = f1ux_rms_norm_new(x, layers[l].att_norm, cfg.rms_eps)
-            let q_raw = f1ux_matmul_new(xn, layers[l].wq)
-            let k_raw = f1ux_matmul_new(xn, layers[l].wk)
+            f1ux_rms_norm_into(x, layers[l].att_norm, cfg.rms_eps, xn)
+            let q = f1ux_matmul_new(xn, layers[l].wq)
+            let k = f1ux_matmul_new(xn, layers[l].wk)
             let v = f1ux_matmul_new(xn, layers[l].wv)
-            tensor_reshape_2d_inplace(q_raw, cfg.n_heads, cfg.head_dim)
-            tensor_reshape_2d_inplace(k_raw, cfg.n_kv_heads, cfg.head_dim)
-            let q = f1ux_rope_new(q_raw, pos, cfg.rope_theta)
-            let k = f1ux_rope_new(k_raw, pos, cfg.rope_theta)
+            tensor_reshape_2d_inplace(q, cfg.n_heads, cfg.head_dim)
+            tensor_reshape_2d_inplace(k, cfg.n_kv_heads, cfg.head_dim)
+            f1ux_rope_inplace(q, pos, cfg.rope_theta)
+            f1ux_rope_inplace(k, pos, cfg.rope_theta)
             tensor_reshape_2d_inplace(q, 1, cfg.dim)
             tensor_reshape_2d_inplace(k, 1, cfg.kv_dim)
 
             f1ux_kv_cache_update(layers[l].k_cache, pos, k)
             f1ux_kv_cache_update(layers[l].v_cache, pos, v)
 
-            let attn = f1ux_attention_step(q, layers[l].k_cache, layers[l].v_cache, pos, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim)
-            let attn_proj = f1ux_matmul_new(attn, layers[l].wo)
-            let x_mid = f1ux_tensor_add_new(x, attn_proj)
+            f1ux_attention_step_into(q, layers[l].k_cache, layers[l].v_cache, pos, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, attn_buf)
+            let attn_proj = f1ux_matmul_new(attn_buf, layers[l].wo)
+            f1ux_tensor_add_inplace(x, attn_proj)
 
-            f1ux_tensor_destroy(xn)
-            f1ux_tensor_destroy(q_raw)
-            f1ux_tensor_destroy(k_raw)
-            f1ux_tensor_destroy(v)
             f1ux_tensor_destroy(q)
             f1ux_tensor_destroy(k)
-            f1ux_tensor_destroy(attn)
+            f1ux_tensor_destroy(v)
             f1ux_tensor_destroy(attn_proj)
-            f1ux_tensor_destroy(x)
 
-            let xn2 = f1ux_rms_norm_new(x_mid, layers[l].ffn_norm, cfg.rms_eps)
-            let g_lin = f1ux_matmul_new(xn2, layers[l].w_gate)
-            let g_act = f1ux_silu_new(g_lin)
-            let u_lin = f1ux_matmul_new(xn2, layers[l].w_up)
-            let swiglu = f1ux_tensor_mul_new(g_act, u_lin)
-            let ffn_out = f1ux_matmul_new(swiglu, layers[l].w_down)
-            x = f1ux_tensor_add_new(x_mid, ffn_out)
+            f1ux_rms_norm_into(x, layers[l].ffn_norm, cfg.rms_eps, xn)
+            let g_lin = f1ux_matmul_new(xn, layers[l].w_gate)
+            let u_lin = f1ux_matmul_new(xn, layers[l].w_up)
+            f1ux_silu_mul_into(g_lin, u_lin, g_buf)
+            let ffn_out = f1ux_matmul_new(g_buf, layers[l].w_down)
+            f1ux_tensor_add_inplace(x, ffn_out)
 
-            f1ux_tensor_destroy(xn2)
             f1ux_tensor_destroy(g_lin)
-            f1ux_tensor_destroy(g_act)
             f1ux_tensor_destroy(u_lin)
-            f1ux_tensor_destroy(swiglu)
             f1ux_tensor_destroy(ffn_out)
-            f1ux_tensor_destroy(x_mid)
-
-        let xf = f1ux_rms_norm_new(x, final_norm, cfg.rms_eps)
-        let logits = f1ux_matmul_new(xf, lm_head)
-        f1ux_tensor_destroy(x)
-        f1ux_tensor_destroy(xf)
 
         let next: i64 = 0
         p_idx += 1
         if p_idx < n_prompt:
+            f1ux_tensor_destroy(x)
             next = prompt_ids[p_idx]
         else:
+            f1ux_rms_norm_into(x, final_norm, cfg.rms_eps, xn)
+            f1ux_tensor_destroy(x)
+            let logits = f1ux_matmul_new(xn, lm_head)
             if temp <= 0.0_f32:
                 next = f1ux_tensor_argmax(logits)
             else:
                 let scaled = f1ux_tensor_scale_new(logits, 1.0_f32 / temp)
-                let probs = f1ux_softmax_rows_new(scaled)
-                next = sample_probs_tensor(probs, cfg.vocab_size, topp, rng_s)
+                f1ux_softmax_rows_inplace(scaled)
+                next = sample_probs_tensor(scaled, cfg.vocab_size, topp, rng_s)
                 f1ux_tensor_destroy(scaled)
-                f1ux_tensor_destroy(probs)
-
-        f1ux_tensor_destroy(logits)
+            f1ux_tensor_destroy(logits)
         pos += 1
 
         if p_idx >= n_prompt:
@@ -559,6 +567,10 @@ fn generate_turn(ar: ptr[mem.Arena], cfg: ptr[SFConfig], emb_w: ptr[u8], final_n
                 t_start = clock()
 
         token = next
+
+    f1ux_tensor_destroy(xn)
+    f1ux_tensor_destroy(attn_buf)
+    f1ux_tensor_destroy(g_buf)
 
     print("")
     if gen_count > 1:
@@ -899,6 +911,29 @@ fn matmul_q6_k(a: ptr[u8], b_data: ptr[u8], out_features: i64, cols: i64, ar: pt
         y[r] = sum
     return out
 
+fn gguf_linear_into(x: ptr[u8], ti: ptr[GGUFTensorInfo], data_base: ptr[u8], out: ptr[u8]):
+    let wptr = data_base + ti.offset
+    if ti.ttype == 12:
+        f1ux_matmul_q4_k_into(x, wptr, ti.byte_len, ti.rows, out)
+        return
+    elif ti.ttype == 8:
+        f1ux_matmul_q8_0_into(x, wptr, ti.byte_len, ti.rows, out)
+        return
+    elif ti.ttype == 14:
+        f1ux_matmul_q6_k_into(x, wptr, ti.byte_len, ti.rows, out)
+        return
+    # Fallback F32 [rows, cols]
+    f1ux_ml_to_cpu(x)
+    let xp = tensor_data_ptr(x)
+    let yp = tensor_data_ptr(out)
+    let wp = wptr as ptr[f32]
+    for r in 0..ti.rows:
+        let row = wp + r * ti.cols
+        let s: f32 = 0.0_f32
+        for c in 0..ti.cols:
+            s += row[c] * xp[c]
+        yp[r] = s
+
 fn gguf_linear(x: ptr[u8], ti: ptr[GGUFTensorInfo], data_base: ptr[u8], ar: ptr[mem.Arena]) -> ptr[u8]:
     let wptr = data_base + ti.offset
     if ti.ttype == 12:
@@ -1170,74 +1205,57 @@ fn gguf_generate_turn(ar: ptr[mem.Arena], cfg: ptr[SFConfig], is_qwen2: bool, us
     let gen_count: i64 = 0
     let t_start: i64 = 0
 
+    let xn = f1ux_tensor_create_2d(1, cfg.dim)
+    let q = f1ux_tensor_create_2d(1, cfg.dim)
+    let k = f1ux_tensor_create_2d(1, cfg.kv_dim)
+    let v = f1ux_tensor_create_2d(1, cfg.kv_dim)
+    let attn = f1ux_tensor_create_2d(1, cfg.dim)
+    let attn_proj = f1ux_tensor_create_2d(1, cfg.dim)
+    let g_lin = f1ux_tensor_create_2d(1, cfg.hidden_dim)
+    let u_lin = f1ux_tensor_create_2d(1, cfg.hidden_dim)
+    let swiglu = f1ux_tensor_create_2d(1, cfg.hidden_dim)
+    let ffn_out = f1ux_tensor_create_2d(1, cfg.dim)
+    let logits = f1ux_tensor_create_2d(1, cfg.vocab_size)
+
     while pos < end_pos:
         let x = gguf_embedding(emb_ti, data_base, token)
         for l in 0..cfg.n_layers:
-            let xn = f1ux_rms_norm_new(x, layers[l].att_norm, cfg.rms_eps)
-            let q = gguf_linear(xn, layers[l].wq, data_base, ar)
-            let k = gguf_linear(xn, layers[l].wk, data_base, ar)
-            let v = gguf_linear(xn, layers[l].wv, data_base, ar)
+            f1ux_rms_norm_into(x, layers[l].att_norm, cfg.rms_eps, xn)
+            gguf_linear_into(xn, layers[l].wq, data_base, q)
+            gguf_linear_into(xn, layers[l].wk, data_base, k)
+            gguf_linear_into(xn, layers[l].wv, data_base, v)
 
             if (layers[l].bq as i64) != 0:
-                let qb = f1ux_tensor_add_new(q, layers[l].bq)
-                f1ux_tensor_destroy(q)
-                q = qb
+                f1ux_tensor_add_inplace(q, layers[l].bq)
             if (layers[l].bk as i64) != 0:
-                let kb = f1ux_tensor_add_new(k, layers[l].bk)
-                f1ux_tensor_destroy(k)
-                k = kb
+                f1ux_tensor_add_inplace(k, layers[l].bk)
             if (layers[l].bv as i64) != 0:
-                let vb = f1ux_tensor_add_new(v, layers[l].bv)
-                f1ux_tensor_destroy(v)
-                v = vb
+                f1ux_tensor_add_inplace(v, layers[l].bv)
 
             tensor_reshape_2d_inplace(q, cfg.n_heads, cfg.head_dim)
             tensor_reshape_2d_inplace(k, cfg.n_kv_heads, cfg.head_dim)
-            let qr = 0 as ptr[u8]
-            let kr = 0 as ptr[u8]
             if is_qwen2:
-                qr = f1ux_rope_neox_new(q, pos, cfg.rope_theta)
-                kr = f1ux_rope_neox_new(k, pos, cfg.rope_theta)
+                f1ux_rope_neox_inplace(q, pos, cfg.rope_theta)
+                f1ux_rope_neox_inplace(k, pos, cfg.rope_theta)
             else:
-                qr = f1ux_rope_new(q, pos, cfg.rope_theta)
-                kr = f1ux_rope_new(k, pos, cfg.rope_theta)
-            f1ux_tensor_destroy(q)
-            f1ux_tensor_destroy(k)
-            tensor_reshape_2d_inplace(qr, 1, cfg.dim)
-            tensor_reshape_2d_inplace(kr, 1, cfg.kv_dim)
-            q = qr
-            k = kr
+                f1ux_rope_inplace(q, pos, cfg.rope_theta)
+                f1ux_rope_inplace(k, pos, cfg.rope_theta)
+            tensor_reshape_2d_inplace(q, 1, cfg.dim)
+            tensor_reshape_2d_inplace(k, 1, cfg.kv_dim)
 
             f1ux_kv_cache_update(layers[l].k_cache, pos, k)
             f1ux_kv_cache_update(layers[l].v_cache, pos, v)
 
-            let attn = f1ux_attention_step(q, layers[l].k_cache, layers[l].v_cache, pos, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim)
-            let attn_proj = gguf_linear(attn, layers[l].wo, data_base, ar)
-            let x_mid = f1ux_tensor_add_new(x, attn_proj)
+            f1ux_attention_step_into(q, layers[l].k_cache, layers[l].v_cache, pos, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, attn)
+            gguf_linear_into(attn, layers[l].wo, data_base, attn_proj)
+            f1ux_tensor_add_inplace(x, attn_proj)
 
-            f1ux_tensor_destroy(xn)
-            f1ux_tensor_destroy(q)
-            f1ux_tensor_destroy(k)
-            f1ux_tensor_destroy(v)
-            f1ux_tensor_destroy(attn)
-            f1ux_tensor_destroy(attn_proj)
-            f1ux_tensor_destroy(x)
-
-            let xn2 = f1ux_rms_norm_new(x_mid, layers[l].ffn_norm, cfg.rms_eps)
-            let g_lin = gguf_linear(xn2, layers[l].w_gate, data_base, ar)
-            let g_act = f1ux_silu_new(g_lin)
-            let u_lin = gguf_linear(xn2, layers[l].w_up, data_base, ar)
-            let swiglu = f1ux_tensor_mul_new(g_act, u_lin)
-            let ffn_out = gguf_linear(swiglu, layers[l].w_down, data_base, ar)
-            x = f1ux_tensor_add_new(x_mid, ffn_out)
-
-            f1ux_tensor_destroy(xn2)
-            f1ux_tensor_destroy(g_lin)
-            f1ux_tensor_destroy(g_act)
-            f1ux_tensor_destroy(u_lin)
-            f1ux_tensor_destroy(swiglu)
-            f1ux_tensor_destroy(ffn_out)
-            f1ux_tensor_destroy(x_mid)
+            f1ux_rms_norm_into(x, layers[l].ffn_norm, cfg.rms_eps, xn)
+            gguf_linear_into(xn, layers[l].w_gate, data_base, g_lin)
+            gguf_linear_into(xn, layers[l].w_up, data_base, u_lin)
+            f1ux_silu_mul_into(g_lin, u_lin, swiglu)
+            gguf_linear_into(swiglu, layers[l].w_down, data_base, ffn_out)
+            f1ux_tensor_add_inplace(x, ffn_out)
 
         let next: i64 = 0
         p_idx += 1
@@ -1245,19 +1263,16 @@ fn gguf_generate_turn(ar: ptr[mem.Arena], cfg: ptr[SFConfig], is_qwen2: bool, us
             f1ux_tensor_destroy(x)
             next = prompt_ids[p_idx]
         else:
-            let xf = f1ux_rms_norm_new(x, final_norm, cfg.rms_eps)
+            f1ux_rms_norm_into(x, final_norm, cfg.rms_eps, xn)
             f1ux_tensor_destroy(x)
-            let logits = gguf_linear(xf, out_ti, data_base, ar)
-            f1ux_tensor_destroy(xf)
+            gguf_linear_into(xn, out_ti, data_base, logits)
             if temp <= 0.0_f32:
                 next = f1ux_tensor_argmax(logits)
             else:
                 let scaled = f1ux_tensor_scale_new(logits, 1.0_f32 / temp)
-                let probs = f1ux_softmax_rows_new(scaled)
-                next = sample_probs_tensor(probs, cfg.vocab_size, topp, rng_s)
+                f1ux_softmax_rows_inplace(scaled)
+                next = sample_probs_tensor(scaled, cfg.vocab_size, topp, rng_s)
                 f1ux_tensor_destroy(scaled)
-                f1ux_tensor_destroy(probs)
-            f1ux_tensor_destroy(logits)
 
         pos += 1
         if p_idx >= n_prompt:
@@ -1282,6 +1297,18 @@ fn gguf_generate_turn(ar: ptr[mem.Arena], cfg: ptr[SFConfig], is_qwen2: bool, us
                 t_start = clock()
         token = next
 
+    f1ux_tensor_destroy(xn)
+    f1ux_tensor_destroy(q)
+    f1ux_tensor_destroy(k)
+    f1ux_tensor_destroy(v)
+    f1ux_tensor_destroy(attn)
+    f1ux_tensor_destroy(attn_proj)
+    f1ux_tensor_destroy(g_lin)
+    f1ux_tensor_destroy(u_lin)
+    f1ux_tensor_destroy(swiglu)
+    f1ux_tensor_destroy(ffn_out)
+    f1ux_tensor_destroy(logits)
+
     print("")
     if gen_count > 1:
         let elapsed_ms: i64 = clock() - t_start
@@ -1294,10 +1321,15 @@ fn gguf_generate_turn(ar: ptr[mem.Arena], cfg: ptr[SFConfig], is_qwen2: bool, us
     return pos
 
 fn run_gguf(ar: ptr[mem.Arena], path: ptr[u8], prompt_ptr: ptr[u8], prompt_len: i64, steps: i64, temp: f32, topp: f32, seed: u64, interactive: bool, use_gpu: bool) -> i32:
-    let gguf_len: i64 = 0
-    let buf = read_bin_file(ar, path, &gguf_len)
+    let mf = f1ux_mmap_open(path)
+    if (mf as i64) == 0:
+        print("Error: mmap_open failed for GGUF")
+        return 1
+    let gguf_len: i64 = f1ux_mmap_size(mf)
+    let buf = f1ux_mmap_data(mf)
     if (buf as i64) == 0 or gguf_len < 24:
-        print("Error: failed to read GGUF file")
+        f1ux_mmap_close(mf)
+        print("Error: invalid GGUF file")
         return 1
 
     let ver = read_u32(buf, 4)
@@ -1536,6 +1568,7 @@ fn run_gguf(ar: ptr[mem.Arena], path: ptr[u8], prompt_ptr: ptr[u8], prompt_len: 
         print("llama.f1x [GGUF v", ver, "]: dim=", cfg.dim, "layers=", cfg.n_layers, "heads=", cfg.n_heads, "kv=", cfg.n_kv_heads, "qwen2=", is_qwen2)
         fflush(0 as ptr[u8])
         gguf_generate_turn(ar, cfg, is_qwen2, false, emb_ti, out_ti, final_norm, layers, data_base, tok_ptrs, tok_lens, ht_ids, n_vocab, eos_id, prompt_ptr, prompt_len, 0, steps, temp, topp, &rng_s)
+        f1ux_mmap_close(mf)
         return 0
 
     let arch_q: str = "qwen2"
@@ -1641,6 +1674,7 @@ fn run_gguf(ar: ptr[mem.Arena], path: ptr[u8], prompt_ptr: ptr[u8], prompt_len: 
         cbuf[ll] = 0_u8
         pos = gguf_generate_turn(ar, cfg, is_qwen2, true, emb_ti, out_ti, final_norm, layers, data_base, tok_ptrs, tok_lens, ht_ids, n_vocab, eos_id, cbuf, ll, pos, steps, temp, topp, &rng_s)
 
+    f1ux_mmap_close(mf)
     return 0
 
 # ----------------------------------------------------------------------------
