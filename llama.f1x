@@ -335,11 +335,20 @@ fn sample_probs_tensor(probs: ptr[u8], vocab_size: i64, topp: f32, rng: ptr[u64]
     let coin: f32 = (((((s * 0x2545F4914F6CDD1D_u64) >> 32_u64) as u32) >> 8_u32) as f32) / 16777216.0_f32
 
     let cdf: f32 = 0.0_f32
+    let p_data = tensor_data_ptr(probs)
     for i in 0..vocab_size:
-        cdf += f1ux_tensor_get(probs, i)
+        cdf += p_data[i]
         if coin < cdf:
             return i
     return vocab_size - 1
+
+fn tensor_reshape_2d_inplace(t: ptr[u8], rows: i64, cols: i64):
+    let tp = t as ptr[i64]
+    tp[1] = 2
+    tp[2] = rows
+    tp[3] = cols
+    tp[10] = cols
+    tp[11] = 1
 
 fn cstr_eq_lit(p: ptr[u8], plen: i64, lit: ptr[u8], llen: i64) -> bool:
     if plen != llen:
@@ -474,12 +483,12 @@ fn generate_turn(ar: ptr[mem.Arena], cfg: ptr[SFConfig], emb_w: ptr[u8], final_n
             let q_raw = f1ux_matmul_new(xn, layers[l].wq)
             let k_raw = f1ux_matmul_new(xn, layers[l].wk)
             let v = f1ux_matmul_new(xn, layers[l].wv)
-            let q_h = f1ux_tensor_reshape_2d(q_raw, cfg.n_heads, cfg.head_dim)
-            let k_h = f1ux_tensor_reshape_2d(k_raw, cfg.n_kv_heads, cfg.head_dim)
-            let q_rot = f1ux_rope_new(q_h, pos, cfg.rope_theta)
-            let k_rot = f1ux_rope_new(k_h, pos, cfg.rope_theta)
-            let q = f1ux_tensor_reshape_2d(q_rot, 1, cfg.dim)
-            let k = f1ux_tensor_reshape_2d(k_rot, 1, cfg.kv_dim)
+            tensor_reshape_2d_inplace(q_raw, cfg.n_heads, cfg.head_dim)
+            tensor_reshape_2d_inplace(k_raw, cfg.n_kv_heads, cfg.head_dim)
+            let q = f1ux_rope_new(q_raw, pos, cfg.rope_theta)
+            let k = f1ux_rope_new(k_raw, pos, cfg.rope_theta)
+            tensor_reshape_2d_inplace(q, 1, cfg.dim)
+            tensor_reshape_2d_inplace(k, 1, cfg.kv_dim)
 
             f1ux_kv_cache_update(layers[l].k_cache, pos, k)
             f1ux_kv_cache_update(layers[l].v_cache, pos, v)
@@ -491,10 +500,6 @@ fn generate_turn(ar: ptr[mem.Arena], cfg: ptr[SFConfig], emb_w: ptr[u8], final_n
             f1ux_tensor_destroy(xn)
             f1ux_tensor_destroy(q_raw)
             f1ux_tensor_destroy(k_raw)
-            f1ux_tensor_destroy(q_h)
-            f1ux_tensor_destroy(k_h)
-            f1ux_tensor_destroy(q_rot)
-            f1ux_tensor_destroy(k_rot)
             f1ux_tensor_destroy(v)
             f1ux_tensor_destroy(q)
             f1ux_tensor_destroy(k)
@@ -806,18 +811,12 @@ fn dequant_q6_k_row(src: ptr[u8], dst: ptr[f32], cols: i64):
         let bp = src + b * 210
         let h16: u32 = read_u16_le(bp, 208)
         let d: f32 = f16_to_f32_val(h16)
-        if b == 0:
-            print("dq0 d=", d)
-            fflush(0 as ptr[u8])
         let y = dst + b * 256
         for half in 0..2:
             let ql = bp + half * 64
             let qh = bp + 128 + half * 32
             let sc = bp + 192 + half * 8
             let yh = y + half * 128
-            if b == 0 and half == 0:
-                print("dq0_h0 yh=", yh as i64)
-                fflush(0 as ptr[u8])
             for l in 0..32:
                 let is_idx: i64 = l / 16
                 let qh_b: u32 = qh[l] as u32
@@ -847,8 +846,6 @@ fn dequant_q6_k_row(src: ptr[u8], dst: ptr[f32], cols: i64):
                 yh[l + 32] = d * s2 * (q2 as f32)
                 yh[l + 64] = d * s4 * (q3 as f32)
                 yh[l + 96] = d * s6 * (q4 as f32)
-    print("dq_end")
-    fflush(0 as ptr[u8])
 
 fn matmul_q6_k(a: ptr[u8], b_data: ptr[u8], out_features: i64, cols: i64, ar: ptr[mem.Arena]) -> ptr[u8]:
     let shape = ar.alloc[i64](2)
@@ -1194,24 +1191,22 @@ fn gguf_generate_turn(ar: ptr[mem.Arena], cfg: ptr[SFConfig], is_qwen2: bool, us
                 f1ux_tensor_destroy(v)
                 v = vb
 
-            let qh = f1ux_tensor_reshape_2d(q, cfg.n_heads, cfg.head_dim)
-            let kh = f1ux_tensor_reshape_2d(k, cfg.n_kv_heads, cfg.head_dim)
+            tensor_reshape_2d_inplace(q, cfg.n_heads, cfg.head_dim)
+            tensor_reshape_2d_inplace(k, cfg.n_kv_heads, cfg.head_dim)
             let qr = 0 as ptr[u8]
             let kr = 0 as ptr[u8]
             if is_qwen2:
-                qr = f1ux_rope_neox_new(qh, pos, cfg.rope_theta)
-                kr = f1ux_rope_neox_new(kh, pos, cfg.rope_theta)
+                qr = f1ux_rope_neox_new(q, pos, cfg.rope_theta)
+                kr = f1ux_rope_neox_new(k, pos, cfg.rope_theta)
             else:
-                qr = f1ux_rope_new(qh, pos, cfg.rope_theta)
-                kr = f1ux_rope_new(kh, pos, cfg.rope_theta)
+                qr = f1ux_rope_new(q, pos, cfg.rope_theta)
+                kr = f1ux_rope_new(k, pos, cfg.rope_theta)
             f1ux_tensor_destroy(q)
             f1ux_tensor_destroy(k)
-            f1ux_tensor_destroy(qh)
-            f1ux_tensor_destroy(kh)
-            q = f1ux_tensor_reshape_2d(qr, 1, cfg.dim)
-            k = f1ux_tensor_reshape_2d(kr, 1, cfg.kv_dim)
-            f1ux_tensor_destroy(qr)
-            f1ux_tensor_destroy(kr)
+            tensor_reshape_2d_inplace(qr, 1, cfg.dim)
+            tensor_reshape_2d_inplace(kr, 1, cfg.kv_dim)
+            q = qr
+            k = kr
 
             f1ux_kv_cache_update(layers[l].k_cache, pos, k)
             f1ux_kv_cache_update(layers[l].v_cache, pos, v)
@@ -1244,14 +1239,14 @@ fn gguf_generate_turn(ar: ptr[mem.Arena], cfg: ptr[SFConfig], is_qwen2: bool, us
             f1ux_tensor_destroy(ffn_out)
             f1ux_tensor_destroy(x_mid)
 
-        let xf = f1ux_rms_norm_new(x, final_norm, cfg.rms_eps)
-        f1ux_tensor_destroy(x)
         let next: i64 = 0
         p_idx += 1
         if p_idx < n_prompt:
-            f1ux_tensor_destroy(xf)
+            f1ux_tensor_destroy(x)
             next = prompt_ids[p_idx]
         else:
+            let xf = f1ux_rms_norm_new(x, final_norm, cfg.rms_eps)
+            f1ux_tensor_destroy(x)
             let logits = gguf_linear(xf, out_ti, data_base, ar)
             f1ux_tensor_destroy(xf)
             if temp <= 0.0_f32:
