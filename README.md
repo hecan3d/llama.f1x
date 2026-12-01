@@ -1,23 +1,26 @@
 # llama.f1x
 
-**LLaMA / Qwen2 inference runtime written in [F1ux](https://github.com/topics/f1ux)** — compact, self-contained LLM inference engine (~1,800 lines in a single [`llama.f1x`](llama.f1x) source file) with Win32 memory-mapped model loading, AVX2/FMA CPU execution, and optional CUDA/ROCm GPU switching.
+**LLaMA / Qwen2 inference runtime written in [F1ux](https://github.com/hecan3d/f1ux)** — compact, self-contained LLM inference engine (~1,800 lines in a single [`llama.f1x`](llama.f1x) source file) with cross-platform memory-mapped model loading, zero-allocation inference loop, AVX2/FMA CPU execution, and a resident CUDA GPU pipeline.
 
 ---
 
 ## Features
 
 - **Dual Format Support**
-  - **GGUF (v2 / v3):** Zero-copy Win32 `mmap` (`CreateFileMappingA` / `MapViewOfFile`) with support for `F32`, `Q4_K`, `Q8_0`, and `Q6_K` quantized weights, plus a built-in GGUF BPE tokenizer.
+  - **GGUF (v2 / v3):** Cross-platform zero-copy `mmap` (`CreateFileMappingA` on Windows, `mmap` on Linux/macOS) with support for `F32`, `Q4_K`, `Q8_0`, and `Q6_K` quantized weights, plus a built-in GGUF BPE tokenizer.
   - **HuggingFace `.safetensors`:** Loads `model.safetensors` alongside `config.json` and `tokenizer.json` using the `ml.*` tensor engine.
+- **Zero-Allocation Execution**
+  - Pre-allocated layer/scratch buffers with in-place and destination-passing ops (`_into` / `_inplace`: `rms_norm_into`, `matmul_q*_into`, `rope*_inplace`, `silu_mul_into`, `attention_step_into`, `add_inplace`) — zero heap allocations inside the token generation loop.
+  - Zero-copy in-place tensor reshaping between attention heads and flat projections.
 - **Model Architecture**
   - LLaMA & Qwen2 (`arch: llama` / `qwen2`, with ChatML formatting in interactive GGUF chat)
   - Grouped-Query Attention (GQA: `n_heads` / `n_kv_heads`)
-  - Rotary Position Embeddings (RoPE, including NeoX-style)
+  - Rotary Position Embeddings (RoPE, including NeoX-style with precomputed sin/cos tables)
   - KV-cache context management
   - Temperature & top-p (nucleus) sampling
 - **Compute Backends**
-  - **CPU:** AVX2 / FMA vectorized kernels (`ml.*` + `f1ux_matmul_*` quantized matmuls)
-  - **GPU:** Optional CUDA/ROCm acceleration (`--gpu` flag or `/gpu` / `/cpu` live switching in chat)
+  - **CPU:** Multi-threaded AVX2 / FMA vectorized kernels (`matmul_q*`, `attention_step` parallelized across heads with AVX2 AXPY accumulation)
+  - **GPU:** Resident CUDA pipeline (`--gpu` flag or `/gpu` / `/cpu` live switching in chat) — keeps activations and KV-cache in VRAM across layers on a dedicated CUDA stream without per-layer `DtoH`/`HtoD` round-trips or synchronous barriers.
 - **Interactive CLI Chat**
   - ANSI-colored terminal UI with live context tracking and runtime commands
 
